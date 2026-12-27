@@ -1,0 +1,314 @@
+/// Planar reflections: the room drawn a second time through a camera mirrored about a level
+/// plane, the floor, into `T_REFLECT`, which the floor's fragments then read where they lie on
+/// screen. The mirror image is drawn without sub-pixel jitter, so that it holds still under
+/// the frames a temporal mode accumulates.
+namespace gpu_host
+
+/// How far above the mirror plane its image starts. The plane's own surface, and whatever
+/// lies flat on it, is not part of the image.
+pub const MIRROR_LIFT: f32 = 0.01
+/// The mirror image's depth is a point's height above the lifted plane over this times its
+/// clip w, so nothing lower than `MIRROR_REACH` times its distance along the view is cut off.
+pub const MIRROR_REACH: f32 = 64.0
+
+/// How a floor mirrors the room.
+@derive(Copy) pub struct Reflections {
+    /// The share of what the floor's polish mirrors that the room's image supplies, where the
+    /// image holds something: 0 for no reflections, which also leaves out their pass.
+    pub strength: f32
+    /// Reflectance of the polish seen head on, and seen along the floor, which Schlick's term
+    /// raises it toward: under 1, since a waxed board is no mirror. The material's clear coat
+    /// strength scales both.
+    pub polish: f32
+    pub grazing: f32
+    /// How far the floor's relief bends a mirrored ray: 0 not at all, 1 as a true mirror of
+    /// that shape would.
+    pub bend: f32
+    /// The tangent of half the angle a mirrored ray would spread over in a polish of roughness
+    /// 1. A polish spreads it by this times its roughness squared, so that what stands on the
+    /// floor mirrors sharply where it meets it and softly higher up.
+    pub spread: f32
+    /// The largest blur radius as a share of image height, before the texel minimum.
+    pub max_blur: f32
+    /// The least it is blurred, in its own texels: it is drawn at half size without
+    /// anti-aliasing, which this hides.
+    pub min_blur: f32
+    /// Samples of the image a floor fragment takes, and which rotation of their pattern each
+    /// pixel starts from. A temporal mode moves through the rotations, which its accumulation
+    /// averages away.
+    pub taps: u32
+    pub dither_frame: u32
+    /// The image fades out between these heights above the floor, and gives way to what the
+    /// floor mirrored without it.
+    pub fade_from: f32
+    pub fade_to: f32
+    /// The relief's bend and the blur shrink to nothing over this share of the image at its
+    /// edges, beyond which there is nothing to read.
+    pub edge: f32
+    /// The most candles that light the mirror image: those nearest the plane, which light
+    /// what shows in it.
+    pub candles: u32
+}
+
+pub const NO_REFLECTIONS: Reflections = Reflections {
+    strength: 0.0, polish: 0.04, grazing: 1.0, bend: 0.0, spread: 0.0, max_blur: 0.0, min_blur: 0.0, taps: 1, dither_frame: 0,
+    fade_from: 1.0, fade_to: 2.0, edge: 0.0, candles: 0,
+}
+
+/// The column-major matrix that mirrors world space about the plane `y = height`.
+pub fn mirror_matrix(height: f32) -> [f32; 16] {
+    let m = IDENTITY
+    m[5] = -1.0
+    m[13] = 2.0 * height
+    m
+}
+
+/// The view-projection of the mirror image of `view_proj` about the plane `y = height`: a
+/// point lands where its mirror image does through `view_proj`, and its depth is its height
+/// above the plane lifted by `MIRROR_LIFT`, over `MIRROR_REACH` times its clip w. The depth
+/// test therefore cuts off everything under the lifted plane, and what is nearer the mirrored
+/// eye along a ray has the lesser depth as long as the eye of `view_proj` is above the plane.
+/// Triangles wind the other way round through it.
+pub fn mirrored_view_proj(view_proj: [f32; 16], height: f32) -> [f32; 16] {
+    let m = view_proj
+    for row in 0u64..4 {
+        m[12 + row] = view_proj[12 + row] + 2.0 * height * view_proj[4 + row]
+        m[4 + row] = -view_proj[4 + row]
+    }
+    m[2] = 0.0
+    m[6] = 1.0 / MIRROR_REACH
+    m[10] = 0.0
+    m[14] = -(height + MIRROR_LIFT) / MIRROR_REACH
+    m
+}
+
+priv fn to_clip(m: [f32; 16], p: [f32; 3]) -> [f32; 4] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+        m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15],
+    ]
+}
+
+/// How far inside frustum plane `plane` of a 0..1 depth clip space `p` lies, negative outside.
+priv fn inside(p: [f32; 4], plane: u64) -> f32 {
+    match plane {
+        0 => p[3] + p[0],
+        1 => p[3] - p[0],
+        2 => p[3] + p[1],
+        3 => p[3] - p[1],
+        4 => p[2],
+        _ => p[3] - p[2],
+    }
+}
+
+/// The part of the screen the level rectangle from `min` to `max` in x and z at height
+/// `height` covers through `view_proj`, as `[left, bottom, right, top]` in normalized device
+/// coordinates, or `.None` when none of it is on screen.
+pub fn floor_window(view_proj: [f32; 16], height: f32, min: [f32; 2], max: [f32; 2]) -> Option<[f32; 4]> {
+    // A convex polygon cut by six planes has at most ten corners.
+    let poly: [[f32; 4]; 12] = [[0.0; 4]; 12]
+    let next: [[f32; 4]; 12] = [[0.0; 4]; 12]
+    poly[0] = to_clip(view_proj, [min[0], height, min[1]])
+    poly[1] = to_clip(view_proj, [max[0], height, min[1]])
+    poly[2] = to_clip(view_proj, [max[0], height, max[1]])
+    poly[3] = to_clip(view_proj, [min[0], height, max[1]])
+    let count: u64 = 4
+    for plane in 0u64..6 {
+        let kept: u64 = 0
+        for i in 0..count {
+            let a = poly[i]
+            let b = poly[(i + 1) % count]
+            let da = inside(a, plane)
+            let db = inside(b, plane)
+            if da >= 0.0 {
+                next[kept] = a
+                kept += 1
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db)
+                next[kept] = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
+                kept += 1
+            }
+        }
+        poly = next
+        count = kept
+        if count < 3 { return .None }
+    }
+    let window: [f32; 4] = [1.0, 1.0, -1.0, -1.0]
+    for i in 0..count {
+        // Inside the near plane, so w is positive.
+        let x = poly[i][0] / poly[i][3]
+        let y = poly[i][1] / poly[i][3]
+        window[0] = std.f32.min(window[0], x)
+        window[1] = std.f32.min(window[1], y)
+        window[2] = std.f32.max(window[2], x)
+        window[3] = std.f32.max(window[3], y)
+    }
+    if window[2] <= window[0] || window[3] <= window[1] { return .None }
+    .Some(window)
+}
+
+/// One frame's mirror: the plane, the camera that looks at it and the part of the screen the
+/// plane's surface covers, through which alone its image shows.
+@derive(Copy) pub struct Mirror {
+    /// The plane `y = height`.
+    pub height: f32
+    /// The unjittered view-projection of the frame's camera.
+    pub view_proj: [f32; 16]
+    /// `[left, bottom, right, top]` of the surface on screen, in normalized device coordinates.
+    pub window: [f32; 4]
+    pub tuning: Reflections
+}
+
+/// The most the blur spreads a read of the image, before the texel minimum, across
+/// and up it as shares of its width and height, through the column-major perspective matrix
+/// `projection`. `max_blur` is a share of the height, which a view that is not square sees
+/// as another share of its width.
+priv fn most_blur(tuning: Reflections, projection: [f32; 16]) -> [f32; 2] {
+    [tuning.max_blur * projection[0] / projection[5], tuning.max_blur]
+}
+
+/// How far beside a fragment of the floor the floor reads its image, across and up the screen
+/// in normalized device coordinates, through `projection` into an image of `image` texels.
+/// The scene shaders spread their samples by up to `most_blur`, with a minimum radius of
+/// `min_blur` texels. The relief can move their centre a further quarter of that radius.
+/// One texel more holds the filter that reads between texels. A share of the
+/// image is twice as far in coordinates that run from -1 to 1.
+pub fn Reflections.reach(tuning: Reflections, projection: [f32; 16], image: [u32; 2]) -> [f32; 2] {
+    let most = most_blur(tuning, projection)
+    let reach: [f32; 2] = [0.0; 2]
+    for axis in 0u64..2 {
+        let texel = 1.0 / image[axis].to_f32()
+        reach[axis] = 2.0 * (1.25 * std.f32.max(most[axis], tuning.min_blur * texel) + texel)
+    }
+    reach
+}
+
+/// The mirror a frame draws, or `.None` when it draws none: `tuning.strength` is not above
+/// 0, the eye at `eye` is not above the lifted plane, or none of the surface from `min` to
+/// `max` in x and z is on screen. The window is widened by `tuning.reach`, as far as the
+/// floor reads beside a fragment through the perspective matrix `projection` of `view_proj`
+/// into an image of `image` texels, the size of `T_REFLECT`.
+pub fn Mirror.plan(
+    tuning: Reflections
+    view_proj: [f32; 16]
+    projection: [f32; 16]
+    image: [u32; 2]
+    eye: [f32; 3]
+    height: f32
+    min: [f32; 2]
+    max: [f32; 2]
+) -> Option<Mirror> {
+    if !(tuning.strength > 0.0) || !(eye[1] > height + MIRROR_LIFT) { return .None }
+    let .Some(seen) = floor_window(view_proj, height, min, max) else { return .None }
+    let reach = tuning.reach(projection, image)
+    let window: [f32; 4] = [
+        std.f32.max(seen[0] - reach[0], -1.0), std.f32.max(seen[1] - reach[1], -1.0),
+        std.f32.min(seen[2] + reach[0], 1.0), std.f32.min(seen[3] + reach[1], 1.0),
+    ]
+    .Some(Mirror { height, view_proj, window, tuning })
+}
+
+/// Whether any of the world-space box from `min` to `max` can show in the mirror: false for
+/// one that lies under the lifted plane, or whose mirror image misses the window. A box that
+/// reaches behind the eye counts as showing.
+pub fn Mirror.shows(mirror: Mirror, min: [f32; 3], max: [f32; 3]) -> bool {
+    let floor = mirror.height + MIRROR_LIFT
+    if max[1] <= floor { return false }
+    let low = 2.0 * mirror.height - max[1]
+    let high = 2.0 * mirror.height - std.f32.max(min[1], floor)
+    let outside: u32 = 15
+    for corner in 0u64..8 {
+        let p = to_clip(mirror.view_proj, [
+            if corner & 1 == 0 { min[0] } else { max[0] },
+            if corner & 2 == 0 { low } else { high },
+            if corner & 4 == 0 { min[2] } else { max[2] },
+        ])
+        if p[3] <= 0.0 { return true }
+        let code: u32 = 0
+        if p[0] < mirror.window[0] * p[3] { code |= 1 }
+        if p[0] > mirror.window[2] * p[3] { code |= 2 }
+        if p[1] < mirror.window[1] * p[3] { code |= 4 }
+        if p[1] > mirror.window[3] * p[3] { code |= 8 }
+        outside &= code
+    }
+    outside == 0
+}
+
+/// A pass that draws the mirror image into `T_REFLECT` and `T_REFLECT_DEPTH`, which are half
+/// the scene's size and have one sample in every mode. The `first` one clears both and later
+/// ones load. Every one keeps depth for the next, and the last must be replaced by its
+/// `mirror_closing()` form.
+pub fn mirror_pass(kind: PassKind, first: bool) -> PassBegin {
+    let load = if first { 0 } else { PASS_LOAD_COLOR | PASS_LOAD_DEPTH }
+    PassBegin { kind, color: T_REFLECT, resolve: T_NONE, depth: T_REFLECT_DEPTH, flags: load | PASS_STORE_DEPTH }
+}
+
+/// The form of the last pass of the mirror image: nothing reads its depth afterwards.
+pub fn mirror_closing(begin: PassBegin) -> PassBegin {
+    PassBegin {
+        kind: begin.kind, color: begin.color, resolve: begin.resolve, depth: begin.depth,
+        flags: begin.flags & (PASS_LOAD_COLOR | PASS_LOAD_DEPTH),
+    }
+}
+
+/// `SceneUniforms.mirror` of a frame without reflections.
+pub const NO_MIRROR_LANES: [[f32; 4]; 4] = [[0.0; 4]; 4]
+
+/// Writes what the scene passes need to read `mirror` in the floor: the view-projection its
+/// image was drawn to match, and `SceneUniforms.mirror` as
+/// `[strength, polish, bend, 0]`, `[blur_x, blur_y, max_blur_x, max_blur_y]`,
+/// `[fade_from, fade_to, taps, dither_frame]` and `[height, edge, min_blur, grazing]`. The blurs
+/// are in shares of the image's width and height: a ray that has travelled `d` past the
+/// floor, seen from `e` in front of it, is blurred by `blur * d / (e + d)` times the
+/// roughness squared of the polish, which `projection`, the column-major perspective matrix
+/// of `mirror.view_proj`, scales.
+pub fn SceneUniforms.set_mirror(mut scene: SceneUniforms, mirror: Mirror, projection: [f32; 16]) {
+    let t = mirror.tuning
+    let most = most_blur(t, projection)
+    scene.mirror_view_proj = mirror.view_proj
+    scene.mirror = [
+        [t.strength, t.polish, t.bend, 0.0],
+        [0.5 * t.spread * projection[0], 0.5 * t.spread * projection[5], most[0], most[1]],
+        [t.fade_from, t.fade_to, t.taps.to_f32(), t.dither_frame.to_f32()],
+        [mirror.height, t.edge, t.min_blur, t.grazing],
+    ]
+}
+
+/// The uniforms the mirror image of `scene` is drawn with: the mirrored camera, the plane,
+/// and `mirror[0][3]` set to 1, which tells the scene shaders to shade cheaply, without
+/// relief, contact shadows or highlights, and to write each fragment's height above the
+/// plane to alpha as `h / (h + fade_to)`. Only the `tuning.candles` candles nearest the plane
+/// are kept, the nearest first and the earlier of two as near: a choice that holds while
+/// their flames flicker. The image itself mirrors nothing.
+pub fn SceneUniforms.mirrored(scene: SceneUniforms, mirror: Mirror) -> SceneUniforms {
+    let out = scene.clone()
+    out.view_proj = mirrored_view_proj(mirror.view_proj, mirror.height)
+    out.camera_pos = [scene.camera_pos[0], 2.0 * mirror.height - scene.camera_pos[1], scene.camera_pos[2]]
+    out.mirror_view_proj = IDENTITY
+    out.mirror = NO_MIRROR_LANES
+    out.mirror[0][3] = 1.0
+    out.mirror[2][1] = mirror.tuning.fade_to
+    out.mirror[3][0] = mirror.height
+    let lit = std.num.min(scene.candle_count, 6).to_u64()
+    let keep = std.num.min(mirror.tuning.candles.to_u64(), lit)
+    let taken = [false; 6]
+    for slot in 0..keep {
+        let best: u64 = 0
+        let least: f32 = std.f32.INFINITY
+        for i in 0..lit {
+            let away = (scene.candle_pos[i][1] - mirror.height).abs()
+            if !taken[i] && away < least {
+                best = i
+                least = away
+            }
+        }
+        taken[best] = true
+        out.candle_pos[slot] = scene.candle_pos[best]
+        out.candle_color[slot] = scene.candle_color[best]
+    }
+    out.candle_count = keep.to_u32()
+    out
+}

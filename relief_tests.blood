@@ -1,0 +1,103 @@
+namespace gpu_host
+
+priv fn relief_config(mode: AaMode, scale: f32) -> RenderConfig {
+    let cfg = RenderConfig.new()
+    assert cfg.set_drawable(2360, 1640)
+    assert cfg.set_caps(CAP_MSAA4)
+    assert cfg.set_aa(mode)
+    if scale != 1.0 { assert cfg.set_scale(scale) }
+    cfg
+}
+
+test "relief is read sharper only where frames accumulate" {
+    // No projection is left without a normal to read it, and the two readings never repeat together.
+    assert RELIEF.blend_floor >= 0.56 && RELIEF.blend_floor < 0.57735
+    // The normal farthest from a cube's diagonal with all three components past the floor is
+    // within a degree of it, so two projections serve everywhere else.
+    let third = (1.0 - 2.0 * RELIEF.blend_floor * RELIEF.blend_floor).sqrt()
+    let one_degree: f32 = 0.999848
+    assert third >= RELIEF.blend_floor && (2.0 * RELIEF.blend_floor + third) / 3.0f32.sqrt() > one_degree
+    assert RELIEF.fine_scale > 2.0 && RELIEF.fine_scale != RELIEF.fine_scale.floor()
+    assert RELIEF.temporal_lod_bias < 0.0 && RELIEF.temporal_lod_bias >= -1.0
+    for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4] {
+        assert RELIEF.lod_bias(relief_config(mode, 1.0)) == 0.0
+        assert RELIEF.lanes(relief_config(mode, 1.0)) == [RELIEF.blend_floor, RELIEF.fine_scale, 1.0, RELIEF.board_seed]
+    }
+    assert RELIEF.lod_bias(relief_config(.Taa, 1.0)) == RELIEF.temporal_lod_bias
+    // Half the pixels along a side is one level more.
+    assert (RELIEF.lod_bias(relief_config(.Taa, 0.5)) - (RELIEF.temporal_lod_bias - 1.0)).abs() < 1.0e-5
+    let taau = RELIEF.lanes(relief_config(.Taau, TAAU_SCALE))
+    assert (taau[2] - TAAU_SCALE * std.f32.exp2(RELIEF.temporal_lod_bias)).abs() < 1.0e-5
+    assert SceneUniforms.storybook_raw(0.0).relief == RELIEF.lanes(RenderConfig.new())
+    assert SceneUniforms.storybook_raw(0.0).relief[2] == 1.0
+}
+
+test "the floorboards' seed is a whole number the shaders can hash" {
+    assert RELIEF.board_seed >= 0.0 && RELIEF.board_seed == std.f32.floor(RELIEF.board_seed)
+    assert RELIEF.board_seed < 16777216.0
+}
+
+test "floorboards reach the uniforms with the layer's own measures" {
+    let scene = SceneUniforms.storybook_raw(0.0)
+    // A face lies within no band until a room names its boards.
+    assert scene.boards == NO_BOARD_LANES && scene.boards[0][3] < 0.0
+    let boards = Floorboards { origin: -36.0, pitch: 0.95, height: 0.0, band: 0.006, start: -2.0, length: 4.0, stagger: 0.25 }
+    scene.set_floorboards(boards, BOARD_RELIEF)
+    assert scene.boards[0] == [-36.0, 1.0 / 0.95, 0.0, 0.006]
+    assert scene.boards[1] == [BOARD_RELIEF.depth, BOARD_RELIEF.bevel, 1.0 / SURFACE_TILE[0][1], 1.0]
+    assert scene.boards[2] == [-2.0, 0.25, 0.25, BOARD_RELIEF.underlay]
+    assert scene.boards[3] == [BOARD_RELIEF.half_width, BOARD_RELIEF.bevel_slope, BOARD_RELIEF.cavity, SURFACE_PLANKS.to_f32()]
+
+    // Wider boards stretch the layer across them, which flattens its slopes that way.
+    let wide = Floorboards { origin: -15.0, pitch: 1.0, height: 0.0, band: 0.006, start: 0.0, length: 4.0, stagger: 0.25 }
+    scene.set_floorboards(wide, BOARD_RELIEF)
+    assert scene.boards[0][1] == 1.0 && (scene.boards[1][3] - 0.95).abs() < 1.0e-6
+
+    // Positive lengths and depths remain distinct from the untraced and endless modes.
+    let long_board = boards
+    long_board.length = 2.0e6
+    let shallow = BOARD_RELIEF
+    shallow.depth = 5.0e-7
+    scene.set_floorboards(long_board, shallow)
+    assert scene.boards[2][1] == 5.0e-7 && scene.boards[1][0] == shallow.depth
+
+    // Boards without ends have no channel across them: the shaders read 0 boards per unit.
+    let endless = Floorboards { origin: -15.0, pitch: 1.0, height: 0.0, band: 0.006, start: 0.0, length: 0.0, stagger: 0.0 }
+    scene.set_floorboards(endless, BOARD_RELIEF)
+    assert scene.boards[2][1] == 0.0 && scene.boards[0][1] == 1.0
+
+    scene.set_floorboards(NO_FLOORBOARDS, BOARD_RELIEF)
+    assert scene.boards == NO_BOARD_LANES
+}
+
+test "the channel between two floorboards is one a board's edge can hold" {
+    let r = BOARD_RELIEF
+    // Narrow beside a board, and no deeper than a few times its own width, so that the far
+    // wall shows from every height the room is seen from.
+    assert r.half_width > 0.0 && r.half_width * 2.0 < 0.1 * SURFACE_TILE[0][0]
+    assert r.depth > 0.0 && r.depth <= 4.0 * r.half_width
+    assert r.bevel > 0.0 && r.half_width + r.bevel < 0.25 * SURFACE_TILE[0][0]
+    assert r.bevel_slope >= 0.0 && r.bevel_slope <= 1.0
+    assert r.cavity >= 0.0 && r.cavity <= 1.0
+    assert r.underlay >= 1.0
+}
+
+test "untraced boards keep a channel of no depth, and flat ones neither round a face nor shade the channel" {
+    let boards = Floorboards { origin: -3.0, pitch: 0.5, height: 0.0, band: 0.006, start: -1.0, length: 3.0, stagger: 0.5 }
+    let traced = SceneUniforms.storybook_raw(0.0)
+    traced.set_floorboards(boards, BOARD_RELIEF)
+    let untraced = SceneUniforms.storybook_raw(0.0)
+    untraced.set_floorboards(boards, BOARD_RELIEF.untraced())
+    // A channel of no depth has no wall for a ray to meet and no lip to hide or shade its
+    // bottom, which is what the shaders draw a flat line for.
+    assert traced.boards[1][0] > 0.0 && untraced.boards[1][0] == 0.0
+    assert untraced.boards[0] == traced.boards[0] && untraced.boards[2] == traced.boards[2]
+    assert untraced.boards[3] == traced.boards[3] && untraced.boards[3][2] == BOARD_RELIEF.cavity
+    assert untraced.boards[1][1] == traced.boards[1][1] && untraced.boards[1][2] == traced.boards[1][2]
+    assert untraced.boards[1][3] == traced.boards[1][3]
+    let flat = SceneUniforms.storybook_raw(0.0)
+    flat.set_floorboards(boards, BOARD_RELIEF.flat())
+    assert flat.boards[1][0] == 0.0 && flat.boards[3][1] == 0.0 && flat.boards[3][2] == 0.0
+    assert flat.boards[0] == traced.boards[0] && flat.boards[2] == traced.boards[2]
+    assert flat.boards[3][0] == traced.boards[3][0] && flat.boards[3][3] == traced.boards[3][3]
+}

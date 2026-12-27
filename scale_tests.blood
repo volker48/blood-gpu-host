@@ -1,0 +1,236 @@
+namespace gpu_host
+
+priv const TUNING: ScaleTuning = ScaleTuning {
+    budget_ms: 16.7, late_after: 1.2, late_share: 0.15, lower_above: 0.9, raise_below: 0.75, smoothing: 0.1,
+    raise_after: 120, hold: 30,
+}
+/// A 60 Hz display's interval between refreshes, in milliseconds.
+priv const REFRESH_MS: f32 = 16.667
+
+/// What a run of frames did to the scale.
+@derive(Copy) priv struct Run {
+    scale: f32
+    changes: u32
+    lowest: f32
+    highest: f32
+}
+
+/// When a 60 Hz display shows a frame the GPU took `gpu_ms` over: at the first refresh
+/// after it is done.
+priv fn shown_after(gpu_ms: f32) -> f32 {
+    let refreshes: f32 = 1.0
+    while refreshes * REFRESH_MS < gpu_ms {
+        refreshes += 1.0
+    }
+    refreshes * REFRESH_MS
+}
+
+/// Feeds `frames` frames whose GPU time is `fixed_ms` plus `full_ms` for a full-size scene,
+/// in proportion to the pixels drawn, with `ripple_ms` added to every other frame, each
+/// shown on a 60 Hz display.
+priv fn drive(mut g: ScaleGovernor, mode: AaMode, frames: u32, fixed_ms: f32, full_ms: f32, ripple_ms: f32) -> Run {
+    let run = Run { scale: g.scale(mode), changes: 0, lowest: g.scale(mode), highest: g.scale(mode) }
+    for frame in 0..frames {
+        let scale = g.scale(mode)
+        let ripple = if frame % 2 == 0 { ripple_ms } else { 0.0 }
+        let gpu_ms = fixed_ms + full_ms * scale * scale + ripple
+        g.report(TUNING, mode, shown_after(gpu_ms), gpu_ms)
+        let next = g.scale(mode)
+        if next != scale { run.changes += 1 }
+        if next < run.lowest { run.lowest = next }
+        if next > run.highest { run.highest = next }
+        run.scale = next
+    }
+    run
+}
+
+/// How many frames of that load pass before the scale changes, `limit` if it never does.
+priv fn frames_until_change(mut g: ScaleGovernor, mode: AaMode, limit: u32, fixed_ms: f32, full_ms: f32) -> u32 {
+    for frame in 0..limit {
+        if drive(mut g, mode, 1, fixed_ms, full_ms, 0.0).changes != 0 { return frame + 1 }
+    }
+    limit
+}
+
+test "the scale starts at the mode's largest and only temporal modes ever leave it" {
+    let g = ScaleGovernor.new()
+    assert g.on()
+    assert g.scale(.Taa) == 1.0 && g.scale(.Taau) == TAAU_SCALE
+    for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4] {
+        let run = drive(mut g, mode, 400, 3.0, 40.0, 0.0)
+        assert run.changes == 0 && run.scale == 1.0
+    }
+    // Those frames taught it nothing about the temporal modes either.
+    assert g.scale(.Taa) == 1.0 && g.scale(.Taau) == TAAU_SCALE
+}
+
+test "every rung is a scale its mode accepts" {
+    assert SCALE_LADDER[0] == 1.0 && SCALE_LADDER[SCALE_LADDER.len() - 1] == MIN_RENDER_SCALE
+    for rung in 1..SCALE_LADDER.len() {
+        assert SCALE_LADDER[rung] < SCALE_LADDER[rung - 1]
+    }
+    for mode in [AaMode.Taa, AaMode.Taau] {
+        let cfg = RenderConfig.new()
+        assert cfg.set_drawable(1280, 720) && cfg.set_caps(CAP_MSAA4) && cfg.set_aa(mode)
+        let g = ScaleGovernor.new()
+        // A load no scale can carry walks the whole ladder.
+        for _ in 0u32..2000 {
+            g.report(TUNING, mode, 100.0, 100.0)
+            assert cfg.set_scale(g.scale(mode))
+            cfg.follow(g)
+            assert cfg.render_scale() == g.scale(mode)
+        }
+        assert g.scale(mode) == MIN_RENDER_SCALE
+    }
+}
+
+test "frames the display gets late lower the scale one rung at a time until they are on time" {
+    let g = ScaleGovernor.new()
+    // 25 ms at full size misses every other refresh, as 18.9 ms at 0.85 does. 15.4 ms at
+    // 0.75 does not.
+    let run = drive(mut g, .Taa, 600, 3.0, 22.0, 0.0)
+    assert run.scale == 0.75 && run.changes == 2 && run.lowest == 0.75 && run.highest == 1.0
+
+    // The same load in TAAU is on time at its largest scale.
+    let small = ScaleGovernor.new()
+    let fits = drive(mut small, .Taau, 600, 3.0, 22.0, 0.0)
+    assert fits.changes == 0 && fits.scale == TAAU_SCALE
+}
+
+test "a long GPU time costs no resolution while every frame is on time" {
+    // 16 ms of a 16.7 ms budget, shown at every refresh.
+    let full = ScaleGovernor.new()
+    assert drive(mut full, .Taa, 5000, 3.0, 13.0, 0.0).changes == 0
+
+    // A GPU other processes share reports a time with their work in it, here twice the
+    // budget, while the display still gets every frame.
+    let shared = ScaleGovernor.new()
+    for _ in 0u32..5000 {
+        shared.report(TUNING, .Taa, REFRESH_MS, 33.0)
+    }
+    assert shared.scale(.Taa) == 1.0
+}
+
+test "the scale comes back when the load eases, no sooner than the wait for each rung" {
+    let g = ScaleGovernor.new()
+    assert drive(mut g, .Taa, 600, 3.0, 22.0, 0.0).scale == 0.75
+    // 9 ms at full size. Each rung back waits for the smoothed time to come down and then
+    // for the calm frames, the second for the hold as well.
+    let first = frames_until_change(mut g, .Taa, 1000, 3.0, 6.0)
+    assert first >= TUNING.raise_after && first < TUNING.raise_after + 20 && g.scale(.Taa) == 0.85
+    let second = frames_until_change(mut g, .Taa, 1000, 3.0, 6.0)
+    assert second >= TUNING.hold + TUNING.raise_after && second < TUNING.hold + TUNING.raise_after + 20
+    assert g.scale(.Taa) == 1.0
+    assert drive(mut g, .Taa, 600, 3.0, 6.0, 0.0).changes == 0
+
+    // TAAU comes back to its own largest scale and no further.
+    let small = ScaleGovernor.new()
+    assert drive(mut small, .Taau, 600, 3.0, 60.0, 0.0).scale == MIN_RENDER_SCALE
+    let eased = drive(mut small, .Taau, 2000, 3.0, 6.0, 0.0)
+    assert eased.scale == TAAU_SCALE && eased.highest == TAAU_SCALE && eased.changes == 2
+}
+
+test "a steady load near a refresh changes the scale at most once" {
+    // Just in time: 16.5 ms never lowers it.
+    let under = ScaleGovernor.new()
+    assert drive(mut under, .Taa, 5000, 3.0, 13.5, 0.0).changes == 0
+
+    // Just late: 17.5 ms lowers it once, and the 13.5 ms that leaves is too much to go back.
+    let over = ScaleGovernor.new()
+    let once = drive(mut over, .Taa, 5000, 3.0, 14.5, 0.0)
+    assert once.changes == 1 && once.scale == 0.85
+
+    // Frames that alternate either side of it, 16.2 and 17.2 ms, do the same.
+    let astride = ScaleGovernor.new()
+    let ripple = drive(mut astride, .Taa, 5000, 3.0, 13.2, 1.0)
+    assert ripple.changes == 1 && ripple.scale == 0.85
+
+    // A load that fits one rung down with little to spare stays there.
+    let tight = ScaleGovernor.new()
+    let held = drive(mut tight, .Taa, 5000, 1.0, 18.5, 0.6)
+    assert held.changes == 1 && held.scale == 0.85
+}
+
+test "one hitch does not lower the scale and unmeasured frames are ignored" {
+    let g = ScaleGovernor.new()
+    assert drive(mut g, .Taa, 200, 3.0, 5.0, 0.0).changes == 0
+    g.report(TUNING, .Taa, 900.0, 900.0)
+    assert g.scale(.Taa) == 1.0
+    assert drive(mut g, .Taa, 200, 3.0, 5.0, 0.0).changes == 0
+
+    // Nor do the slow first frames of a session or of a mode, however slow.
+    let cold = ScaleGovernor.new()
+    for _ in 0u32..10 {
+        cold.report(TUNING, .Taa, 900.0, 300.0)
+    }
+    assert cold.scale(.Taa) == 1.0
+    assert drive(mut cold, .Taa, 600, 3.0, 5.0, 0.0).changes == 0
+
+    // Neither time: nothing to learn from.
+    let blind = ScaleGovernor.new()
+    for _ in 0u32..400 {
+        blind.report(TUNING, .Taa, 0.0, 0.0)
+        blind.report(TUNING, .Taa, -1.0, -5.0)
+        blind.report(TUNING, .Taa, 0.0 / 0.0, 0.0 / 0.0)
+    }
+    assert blind.scale(.Taa) == 1.0
+}
+
+test "a wait the host reports as no interval costs no resolution, where two reported as frames would" {
+    // A device that cannot time its GPU, on time at 60 Hz, whose display twice asks for
+    // nothing for a minute, five frames apart.
+    let heard = ScaleGovernor.new()
+    let spared = ScaleGovernor.new()
+    for frame in 0u32..200 {
+        let away = frame == 100 || frame == 106
+        heard.report(TUNING, .Taa, if away { 60000.0 } else { REFRESH_MS }, 0.0)
+        spared.report(TUNING, .Taa, if away { 0.0 } else { REFRESH_MS }, 0.0)
+    }
+    assert heard.scale(.Taa) < 1.0
+    assert spared.scale(.Taa) == 1.0
+}
+
+test "late frames lower the scale only where a smaller scene would help" {
+    // The GPU is known to be quick: whatever holds the frames up, it is not the scene.
+    let bound = ScaleGovernor.new()
+    for _ in 0u32..400 {
+        bound.report(TUNING, .Taa, 40.0, 6.0)
+    }
+    assert bound.scale(.Taa) == 1.0
+
+    // A device that cannot time its GPU has the interval alone to go by.
+    let untimed = ScaleGovernor.new()
+    for _ in 0u32..400 {
+        untimed.report(TUNING, .Taa, REFRESH_MS, 0.0)
+    }
+    assert untimed.scale(.Taa) == 1.0
+    for _ in 0u32..20 {
+        untimed.report(TUNING, .Taa, 2.0 * REFRESH_MS, 0.0)
+    }
+    assert untimed.scale(.Taa) == 0.85
+    // Frames a refresh apart do not show whether the larger scene would fit, so it stays.
+    for _ in 0u32..2000 {
+        untimed.report(TUNING, .Taa, REFRESH_MS, 0.0)
+    }
+    assert untimed.scale(.Taa) == 0.85
+    // On a display twice as fast they do.
+    for _ in 0u32..2000 {
+        untimed.report(TUNING, .Taa, 0.5 * REFRESH_MS, 0.0)
+    }
+    assert untimed.scale(.Taa) == 1.0
+}
+
+test "turning dynamic resolution off or restarting returns to the largest scale" {
+    let g = ScaleGovernor.new()
+    assert drive(mut g, .Taa, 600, 3.0, 40.0, 0.0).scale < 1.0
+    g.set_on(false)
+    assert !g.on() && g.scale(.Taa) == 1.0 && g.scale(.Taau) == TAAU_SCALE
+    assert drive(mut g, .Taa, 600, 3.0, 40.0, 0.0).changes == 0
+    g.set_on(true)
+    assert g.on() && g.scale(.Taa) == 1.0
+    assert drive(mut g, .Taa, 600, 3.0, 40.0, 0.0).scale < 1.0
+    g.restart()
+    assert g.on() && g.scale(.Taa) == 1.0
+    // After a restart, a light load holds the largest scale.
+    assert drive(mut g, .Taa, 600, 3.0, 5.0, 0.0).changes == 0
+}

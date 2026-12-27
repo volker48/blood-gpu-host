@@ -1,0 +1,136 @@
+namespace gpu_host
+
+/// A room's air with no two parameters alike, so that each can be told from the others in
+/// the lanes it is sent in.
+priv const AIR: Volumetrics = Volumetrics {
+    steps: 6, dither_frame: 5, bounds: [[-16.0, 0.5, -2.0], [15.0, 12.5, 2.5]],
+    scatter: 0.03, extinction: 0.0015, height_falloff: 0.5, density_floor: 0.2,
+    ambient: [0.3, 0.24, 0.21], anisotropy: 0.4, noise: 0.35, noise_frequency: 0.36, noise_offset: [0.01, 0.02, 0.04],
+    key: 1.0, key_shadow: 0.75, moon: 0.6, moon_shadow: 0.25, point: 0.013, point_core: 0.22, point_reach: 1.3,
+    beam: VolumeBeam {
+        color: [5.0, 9.0, 20.0], to_light: [-0.6, 0.64, -0.48], sill: [-8.2, 4.6, -1.96], half_width: 1.4, spring: 2.7,
+        soft: 0.14, spread: 0.035, falloff: 3.5, bar: 0.05, bar_spacing: 1.35,
+        blocker: [[-3.3, 0.52, -1.7], [3.4, 10.2, 1.6]], pool: 0.55, pool_sheen: 0.004, steps: 7, opening_depth: 0.45,
+    },
+    depth_tolerance: 0.02,
+}
+
+test "the volume is half the scene's size in every mode, rounds odd sizes down and never reaches zero" {
+    for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4, AaMode.Taa] {
+        assert config(2360, 1640, mode).target(T_VOLUME) == hdr(1180, 820)
+        assert config(429, 241, mode).target(T_VOLUME) == hdr(214, 120)
+        assert config(1601, 999, mode).target(T_VOLUME) == hdr(800, 499)
+        assert config(1, 1, mode).target(T_VOLUME) == hdr(1, 1)
+    }
+    // An upscaling mode marches half the scene it draws, not half the drawable.
+    let up = config(2360, 1640, .Taau)
+    assert up.target(T_SCENE) == hdr(1581, 1099) && up.target(T_VOLUME) == hdr(790, 549)
+    assert up.set_scale(0.5)
+    assert up.target(T_SCENE) == hdr(1180, 820) && up.target(T_VOLUME) == hdr(590, 410)
+}
+
+test "the march reads view depth into the volume with every parameter in its lane" {
+    let cfg = config(1601, 999, .Msaa4)
+    let cmds = [GpuCmd.EndPass; 1]
+    let params = post_buffer(1)
+    let cmd_len: u64 = 0
+    let post_len: u64 = 0
+    let proj = projection(1.0, 90.0)
+    assert emit_volumetric(cfg, IDENTITY, proj, AIR, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 1 && post_len == 1
+    assert cmds[0] == .Post(PostDraw { program: .Volumetric, dst: T_VOLUME, sources: one(T_SCENE_Z), params: 0, flags: POST_BLEND_REPLACE })
+    let v = params[0].v
+    assert v[0] == [0.55, 0.004, 1601.0, 999.0]
+    // A camera at the origin that looks down -z with a square, unjittered view.
+    assert v[1] == [1.0, 0.0, 0.0, 0.0] && v[2] == [0.0, 1.0, 0.0, 0.0]
+    assert v[3] == [6.0, 5.0, 0.4, 0.35]
+    assert v[4] == [0.03, 0.0015, 0.5, 0.2]
+    assert v[5] == [0.3, 0.24, 0.21, 0.36]
+    assert v[6] == [0.01, 0.02, 0.04, 0.013]
+    assert v[7] == [-16.0, 0.5, -2.0, 0.22] && v[8] == [15.0, 12.5, 2.5, 1.3]
+    assert v[9] == [1.0, 0.75, 0.6, 0.25]
+    assert v[10] == [5.0, 9.0, 20.0, 3.5]
+    assert v[11] == [-0.6, 0.64, -0.48, 0.035]
+    assert v[12] == [-8.2, 4.6, -1.96, 1.4]
+    assert v[13] == [2.7, 0.14, 0.05, 1.35]
+    assert v[14] == [-3.3, 0.52, -1.7, 7.0] && v[15] == [3.4, 10.2, 1.6, 0.45]
+    assert validate_frame(cfg.targets().slots, cmds, [SceneUniforms.storybook_raw(0.0)], params)?.posts == 1
+    // The march takes its lights and the shadow map from the frame's uniforms.
+    let bare = try validate_frame(cfg.targets().slots, cmds, [], params)
+    assert bare is .Err(.MissingUniforms)
+    assert !emit_volumetric(cfg, IDENTITY, proj, AIR, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 1 && post_len == 1
+}
+
+test "the upsample draws the volume over the scene by depth and keeps what the scene held" {
+    for mode in [AaMode.None, AaMode.Msaa4, AaMode.Taau] {
+        let cfg = config(1601, 999, mode)
+        let scene = cfg.target(T_SCENE)
+        let volume = cfg.target(T_VOLUME)
+        let cmds = [GpuCmd.EndPass; 1]
+        let params = post_buffer(1)
+        let cmd_len: u64 = 0
+        let post_len: u64 = 0
+        assert emit_volumetric_apply(cfg, AIR, mut cmds, mut params, mut cmd_len, mut post_len)
+        assert cmd_len == 1 && post_len == 1
+        assert cmds[0] == .Post(PostDraw {
+            program: .VolumetricApply, dst: T_SCENE, sources: post_sources(T_VOLUME, T_SCENE_Z, T_NONE, T_NONE), params: 0,
+            flags: POST_BLEND_OVER | POST_LOAD,
+        })
+        assert params[0].v[0] == [volume.width.to_f32(), volume.height.to_f32(), scene.width.to_f32(), scene.height.to_f32()]
+        assert params[0].v[1] == [0.02, 0.0, 0.0, 0.0]
+        for lane in 2u64..16 {
+            assert params[0].v[lane] == [0.0; 4]
+        }
+        assert validate_frame(cfg.targets().slots, cmds, [SceneUniforms.storybook_raw(0.0)], params)?.posts == 1
+        assert !emit_volumetric_apply(cfg, AIR, mut cmds, mut params, mut cmd_len, mut post_len)
+        assert cmd_len == 1 && post_len == 1
+    }
+}
+
+priv fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+priv fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+test "a ray frame takes a pixel and its view depth back to the world point drawn there" {
+    // A camera turned to the right and tipped down, away from the origin.
+    let right: [f32; 3] = [0.8, 0.0, 0.6]
+    let up: [f32; 3] = [0.168, 0.96, -0.224]
+    let forward: [f32; 3] = [0.576, -0.28, -0.768]
+    let eye: [f32; 3] = [1.5, 5.6, 38.0]
+    let view = IDENTITY
+    for axis in 0u64..3 {
+        view[axis * 4] = right[axis]
+        view[axis * 4 + 1] = up[axis]
+        view[axis * 4 + 2] = -forward[axis]
+    }
+    view[12] = -dot3(right, eye)
+    view[13] = -dot3(up, eye)
+    view[14] = dot3(forward, eye)
+    let plain = projection(1.0, 90.0)
+    plain[0] = 1.3
+    plain[5] = 2.1
+    for jitter in [[0.0f32, 0.0], [0.37, -0.21]] {
+        let proj = jittered(plain, jitter, 1280, 720)
+        let rays = view_ray_frame(view, proj)
+        let across: [f32; 3] = [rays[0][0], rays[0][1], rays[0][2]]
+        let upward: [f32; 3] = [rays[1][0], rays[1][1], rays[1][2]]
+        let ahead = cross3(upward, across)
+        let length = dot3(ahead, ahead).sqrt()
+        for point in [[12.0f32, 1.0, 20.0], [20.0, -6.0, 9.5], [9.0, 4.0, 30.0], [30.0, -9.0, 2.0]] {
+            let from_eye: [f32; 3] = [point[0] - eye[0], point[1] - eye[1], point[2] - eye[2]]
+            let depth = dot3(forward, from_eye)
+            assert depth > 1.0
+            // Where the scene's own matrices draw the point: clip w is its view depth.
+            let x = (proj[0] * dot3(right, from_eye) - proj[8] * depth) / depth
+            let y = (proj[5] * dot3(up, from_eye) - proj[9] * depth) / depth
+            assert x.abs() < 1.0 && y.abs() < 1.0
+            for axis in 0u64..3 {
+                let along = ahead[axis] / length + (x + rays[0][3]) * across[axis] + (y + rays[1][3]) * upward[axis]
+                assert (eye[axis] + depth * along - point[axis]).abs() < 0.001
+            }
+        }
+    }
+}

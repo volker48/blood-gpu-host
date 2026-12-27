@@ -1,0 +1,450 @@
+namespace gpu_host
+
+test "GPU buffer strides and alignment" {
+    assert vertex_size() == 28
+    assert std.mem.align_of<Vertex>() == 4
+    assert instance_size() == 88
+    assert std.mem.align_of<InstanceData>() == 4
+    assert uniform_size() == 11184
+    assert std.mem.align_of<SceneUniforms>() == 16
+    assert std.mem.size_of<GiProbe>() == 48
+    assert std.mem.align_of<GiProbe>() == 16
+}
+
+test "storybook lighting interpolates in linear space" {
+    let day = SceneUniforms.storybook_raw(0.0)
+    let night = SceneUniforms.storybook_raw(1.0)
+    assert day.shadow_texel == 1.0 / 1024.0
+    assert day.has_shadow == 0 && day.candle_count == 0
+    assert day.picture_color == [0.0; 4] && night.picture_color == [0.0; 4]
+    assert day.key_color[0] == 2.7
+    assert (night.key_color[0] - 0.06).abs() < 0.00001
+    assert (night.moon_color[2] - 0.75).abs() < 0.00001
+    assert (night.sky_color[2] - 0.13).abs() < 0.00001
+    assert (SceneUniforms.storybook_raw(0.5).env_intensity - 0.375).abs() < 0.00001
+}
+
+test "command tags, uniform snapshots and reset" {
+    assert command_size() == 24
+    assert std.mem.align_of<GpuCmd>() == 4
+    assert std.mem.size_of<PassBegin>() == 20 && std.mem.size_of<PostDraw>() == 20
+    assert post_params_size() == 256 && std.mem.align_of<PostParams>() == 16
+    assert std.mem.size_of<FrameInfo>() == 36
+    assert std.mem.size_of<MeshDesc>() == 12
+    assert std.mem.align_of<MeshDesc>() == 4
+    let b = CommandBuffer.with_capacity(6, 2, 1)
+    let draw = Draw { mesh: 17, first_index: 3, index_count: 6, first_instance: 9, instance_count: 2 }
+    let begin = msaa().scene_pass(.Opaque, true)
+    let params = PostParams.zeroed()
+    params.v[15] = [1.0, 2.0, 3.0, 4.0]
+    for i in 0..2 {
+        let scene = SceneUniforms.storybook_raw(0.0)
+        b.begin_pass(begin)
+        b.set_uniforms(scene)
+        scene.dark = 1.0
+        b.set_uniforms(scene)
+        b.draw_indexed_instanced(draw)
+        b.end_pass()
+        b.post(.Composite, T_OUTPUT, post_sources(T_SCENE, T_BLOOM_0, T_NONE, T_NONE), POST_BLEND_REPLACE, params)
+        assert b.commands().len() == 6
+        assert b.commands()[0] == .BeginPass(begin)
+        assert b.commands()[1] == .SetUniforms(0)
+        assert b.commands()[2] == .SetUniforms(1)
+        assert b.commands()[3] == .DrawIndexedInstanced(draw)
+        assert b.commands()[4] == .EndPass
+        assert b.commands()[5] == .Post(PostDraw { program: .Composite, dst: T_OUTPUT, sources: 0xFFFF0F03, params: 0, flags: 0 })
+        assert b.uniforms()[0].dark == 0.0 && b.uniforms()[1].dark == 1.0
+        assert b.post_params().len() == 1 && b.post_params()[0].v[15][3] == 4.0
+        b.reset()
+        assert b.commands().is_empty() && b.uniforms().is_empty() && b.post_params().is_empty()
+    }
+}
+
+priv fn config(width: u32, height: u32, mode: AaMode) -> RenderConfig {
+    let cfg = RenderConfig.new()
+    assert cfg.set_drawable(width, height)
+    assert cfg.set_caps(CAP_MSAA4)
+    assert cfg.set_aa(mode)
+    cfg
+}
+
+priv fn msaa() -> RenderConfig { config(640, 360, .Msaa4) }
+
+priv fn begin(kind: PassKind) -> PassBegin {
+    if kind == .Shadow { PassBegin.shadow() } else { msaa().scene_pass(kind, true) }
+}
+
+priv const TRIANGLE: MeshDesc = MeshDesc { id: 4, vertex_count: 3, index_count: 3 }
+priv const VERTEX: Vertex = Vertex { position: [0.0; 3], normal: [0.0, 1.0, 0.0], rgba: [255, 64, 0, 39] }
+priv const DRAW: Draw = Draw { mesh: 4, first_index: 0, index_count: 3, first_instance: 0, instance_count: 2 }
+priv const OBJECT: InstanceData = InstanceData { transform: IDENTITY, tint: [1.0; 4], flags: RECEIVE_SHADOW, layer: .Opaque }
+
+test "recording service preserves uploads between submissions" {
+    provide { RecordingGpuHost } {
+        let state = GpuState.new()
+        GpuHost.configure(mut state, msaa())
+        GpuHost.upload(mut state, TRIANGLE, [VERTEX; 3], [0, 1, 2])?
+        let b = CommandBuffer.new()
+        b.begin_pass(begin(.Shadow))
+        b.set_uniforms(SceneUniforms.storybook_raw(0.0))
+        b.draw_indexed_instanced(DRAW)
+        b.end_pass()
+        let stats = GpuHost.submit(mut state, b, [OBJECT, OBJECT])?
+        assert stats == FrameStats { passes: 1, draws: 1, instances: 2, posts: 0 }
+        assert GpuHost.submit(mut state, b, [OBJECT, OBJECT])? == stats
+        assert state.draws()[0].pass == .Shadow
+    }
+}
+
+priv fn record_pass(mut b: CommandBuffer, kind: PassKind, draw: Draw) {
+    b.begin_pass(begin(kind))
+    b.set_uniforms(SceneUniforms.storybook_raw(0.5))
+    b.draw_indexed_instanced(draw)
+    b.end_pass()
+}
+
+test "record all four passes, indexed offsets and instance ranges in order" {
+    provide { RecordingGpuHost } {
+        let h = GpuState.new()
+        GpuHost.configure(mut h, msaa())
+        let mesh = MeshDesc { id: 4, vertex_count: 3, index_count: 6 }
+        GpuHost.upload(mut h, mesh, [VERTEX; 3], [0, 1, 2, 2, 1, 0])?
+        let b = CommandBuffer.new()
+        let objects = [OBJECT, OBJECT, OBJECT, OBJECT]
+        objects[2].layer = .Flame
+        objects[3].layer = .Clear
+        record_pass(mut b, .Shadow, DRAW)
+        record_pass(mut b, .Opaque, DRAW)
+        let d = DRAW
+        d.first_index = 3
+        d.instance_count = 1
+        d.first_instance = 2
+        record_pass(mut b, .Flame, d)
+        d.first_instance = 3
+        record_pass(mut b, .Clear, d)
+        assert GpuHost.submit(mut h, b, objects)? == FrameStats { passes: 4, draws: 4, instances: 6, posts: 0 }
+        b.reset()
+        assert h.draws().len() == 4
+        assert h.draws()[0].pass == .Shadow && h.draws()[1].pass == .Opaque
+        assert h.draws()[2].pass == .Flame && h.draws()[2].draw.first_instance == 2
+        assert h.draws()[3] == RecordedDraw { pass: .Clear, uniform_index: 3, shading: SHADE_DEFAULT, draw: d }
+        assert GpuHost.submit(mut h, b, [])?.draws == 0
+        assert h.draws().is_empty()
+    }
+}
+
+test "invalid uploads leave existing mesh intact" {
+    provide { RecordingGpuHost } {
+        let h = GpuState.new()
+        GpuHost.configure(mut h, msaa())
+        GpuHost.upload(mut h, TRIANGLE, [VERTEX; 3], [0, 1, 2])?
+        assert (try GpuHost.upload(mut h, TRIANGLE, [VERTEX; 2], [0, 1, 0])) is .Err(.InvalidMesh(4))
+        assert (try GpuHost.upload(mut h, TRIANGLE, [VERTEX; 3], [0, 1, 3])) is .Err(.InvalidMesh(4))
+        assert (try GpuHost.upload(mut h, TRIANGLE, [VERTEX; 3], [0, 1])) is .Err(.InvalidMesh(4))
+        let b = CommandBuffer.new()
+        record_pass(mut b, .Opaque, DRAW)
+        assert GpuHost.submit(mut h, b, [OBJECT, OBJECT])?.draws == 1
+    }
+}
+
+test "failed submissions preserve the last successful recording" {
+    provide { RecordingGpuHost } {
+        let h = GpuState.new()
+        GpuHost.configure(mut h, msaa())
+        let b = CommandBuffer.new()
+        record_pass(mut b, .Opaque, DRAW)
+        assert (try GpuHost.submit(mut h, b, [OBJECT, OBJECT])) is .Err(.UnknownMesh(4))
+        GpuHost.upload(mut h, TRIANGLE, [VERTEX; 3], [0, 1, 2])?
+        let objects = [OBJECT, OBJECT]
+        let stats = GpuHost.submit(mut h, b, objects)?
+        assert stats.draws == 1
+        b.reset()
+        record_pass(mut b, .Shadow, DRAW)
+        let d = DRAW
+        d.first_index = std.u32.MAX
+        record_pass(mut b, .Opaque, d)
+        assert (try GpuHost.submit(mut h, b, objects)) is .Err(.IndexRange)
+        b.reset()
+        d = DRAW
+        d.first_instance = std.u32.MAX
+        record_pass(mut b, .Opaque, d)
+        assert (try GpuHost.submit(mut h, b, objects)) is .Err(.InstanceRange)
+        b.reset()
+        record_pass(mut b, .Opaque, DRAW)
+        objects[1].layer = .Clear
+        assert (try GpuHost.submit(mut h, b, objects)) is .Err(.WrongLayer)
+        assert h.draws().len() == 1 && h.draws()[0].pass == .Opaque
+    }
+}
+
+test "motes are drawn in a pass of their own, which draws nothing else" {
+    provide { RecordingGpuHost } {
+        let h = GpuState.new()
+        GpuHost.configure(mut h, msaa())
+        GpuHost.upload(mut h, MeshDesc { id: 4, vertex_count: 3, index_count: 6 }, [VERTEX; 3], [0, 1, 2, 2, 1, 0])?
+        let b = CommandBuffer.new()
+        let objects = [OBJECT, OBJECT]
+        objects[0].layer = .Mote
+        objects[1].layer = .Mote
+        record_pass(mut b, .Mote, DRAW)
+        assert GpuHost.submit(mut h, b, objects)? == FrameStats { passes: 1, draws: 1, instances: 2, posts: 0 }
+        assert h.draws()[0].pass == .Mote && h.draws()[0].shading == SHADE_DEFAULT
+        // A mote is no see-through surface at rest, nor one of those a mote.
+        for kind in [PassKind.Clear, PassKind.Opaque, PassKind.Flame] {
+            b.reset()
+            record_pass(mut b, kind, DRAW)
+            assert (try GpuHost.submit(mut h, b, objects)) is .Err(.WrongLayer)
+        }
+        objects[1].layer = .Clear
+        b.reset()
+        record_pass(mut b, .Mote, DRAW)
+        assert (try GpuHost.submit(mut h, b, objects)) is .Err(.WrongLayer)
+        // Its fragments are shaded as surfaces are.
+        assert PassKind.Mote.shades() && PassKind.Clear.shades() && !PassKind.Flame.shades()
+    }
+}
+
+test "an instance names one of the material sets the table holds" {
+    provide { RecordingGpuHost } {
+        let h = GpuState.new()
+        GpuHost.configure(mut h, msaa())
+        GpuHost.upload(mut h, TRIANGLE, [VERTEX; 3], [0, 1, 2])?
+        let b = CommandBuffer.new()
+        record_pass(mut b, .Opaque, DRAW)
+        let objects = [OBJECT, OBJECT]
+        for set in [MaterialSet.Item, MaterialSet.Shell, MaterialSet.Painted, MaterialSet.Wire, MaterialSet.Rug] {
+            objects[0].flags = set.flags() | RECEIVE_SHADOW
+            objects[1].flags = set.flags() | GRAIN_STANDS
+            assert GpuHost.submit(mut h, b, objects)?.instances == 2
+        }
+        // Set 5 and finish 0 would be row 100 of the 100 the shaders hold.
+        for set in [MATERIAL_SETS, 15] {
+            objects[1].flags = (set << MATERIAL_SET_SHIFT) | GRAIN_STANDS
+            assert (try GpuHost.submit(mut h, b, objects)) == .Err(.UnknownMaterialSet(set))
+        }
+        // The vertex stage works the row out in every pass that shades.
+        b.reset()
+        objects = [OBJECT, OBJECT]
+        objects[0].layer = .Flame
+        objects[0].flags = 5 << MATERIAL_SET_SHIFT
+        let one = DRAW
+        one.instance_count = 1
+        record_pass(mut b, .Flame, one)
+        assert (try GpuHost.submit(mut h, b, objects)) == .Err(.UnknownMaterialSet(5))
+    }
+}
+
+test "reject invalid pass sequencing and stale bindings" {
+    provide { RecordingGpuHost } {
+        let h = GpuState.new()
+        GpuHost.configure(mut h, msaa())
+        let b = CommandBuffer.new()
+        b.end_pass()
+        assert (try GpuHost.submit(mut h, b, [])) is .Err(.InvalidPass)
+        b.reset()
+        b.draw_indexed_instanced(DRAW)
+        assert (try GpuHost.submit(mut h, b, [])) is .Err(.InvalidPass)
+        b.reset()
+        b.set_uniforms(SceneUniforms.storybook_raw(0.0))
+        assert (try GpuHost.submit(mut h, b, [])) is .Err(.InvalidPass)
+        b.reset()
+        b.begin_pass(begin(.Shadow))
+        assert (try GpuHost.submit(mut h, b, [])) is .Err(.InvalidPass)
+        b.begin_pass(begin(.Opaque))
+        assert (try GpuHost.submit(mut h, b, [])) is .Err(.InvalidPass)
+        b.reset()
+        b.begin_pass(begin(.Shadow))
+        b.set_uniforms(SceneUniforms.storybook_raw(0.0))
+        b.end_pass()
+        b.begin_pass(begin(.Opaque))
+        b.draw_indexed_instanced(DRAW)
+        b.end_pass()
+        assert (try GpuHost.submit(mut h, b, [])) is .Err(.MissingUniforms)
+    }
+}
+
+test "accept six candle slots and reject excess lights" {
+    provide { RecordingGpuHost } {
+        let h = GpuState.new()
+        GpuHost.configure(mut h, msaa())
+        let b = CommandBuffer.new()
+        let scene = SceneUniforms.storybook_raw(1.0)
+        scene.candle_count = 6
+        scene.candle_pos[5] = [1.0, 2.0, 3.0, 0.0]
+        b.begin_pass(begin(.Opaque))
+        b.set_uniforms(scene)
+        b.end_pass()
+        assert GpuHost.submit(mut h, b, [])?.passes == 1
+        assert b.uniforms()[0].candle_pos[5][2] == 3.0
+        scene.candle_count = 7
+        b.begin_pass(begin(.Clear))
+        b.set_uniforms(scene)
+        b.end_pass()
+        assert (try GpuHost.submit(mut h, b, [])) is .Err(.InvalidUniforms)
+    }
+}
+
+test "host initialization rejects out-of-range darkness without writing" {
+    let scene = SceneUniforms.storybook_raw(0.0)
+    assert storybook_uniforms(mut scene, 1.0) == 1
+    assert storybook_uniforms(mut scene, -0.1) == 0
+    assert storybook_uniforms(mut scene, 1.1) == 0
+    assert scene.dark == 1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reuse(mut b: CommandBuffer) {
+    b.reset()
+    record_pass(mut b, .Opaque, DRAW)
+}
+
+test "reserved frame can be reused without heap allocation" {
+    let b = CommandBuffer.with_capacity(4, 1, 0)
+    reuse(mut b)
+    reuse(mut b)
+    assert b.commands().len() == 4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_gi_pass_no_alloc(mut probes: [GiProbe; 40]) {
+    gi_inject_point_bounce(mut probes, [0.0, 2.3, 0.0], [1.0, 0.4, 0.1], 4.5, true)
+    gi_diffuse_second_bounce(mut probes)
+}
+
+test "dynamic GI probes keep non-negative SH bounds, continuity, shelf occlusion and an exact second bounce" {
+    let center = gi_probe_index(2, 1, 0)
+
+    // Near-field continuity: small displacement across d=0.05 produces smooth L1 change.
+    let s1 = [EMPTY_GI_PROBE; 40]
+    let s2 = [EMPTY_GI_PROBE; 40]
+    let ppos = gi_probe_pos(2, 1, 0)
+    gi_inject_point_bounce(mut s1, [ppos[0] + 0.04, ppos[1], ppos[2]], [2.0, 2.0, 2.0], 3.0, false)
+    gi_inject_point_bounce(mut s2, [ppos[0] + 0.06, ppos[1], ppos[2]], [2.0, 2.0, 2.0], 3.0, false)
+    assert (s2[center].r[1] - s1[center].r[1]).abs() < 0.02
+
+    // Shelf occlusion: emitter in bay 2 (y=5.5) strongly attenuates bay 1 (y=2.3) when occlude_shelves=true.
+    let occ_on = [EMPTY_GI_PROBE; 40]
+    let occ_off = [EMPTY_GI_PROBE; 40]
+    gi_inject_point_bounce(mut occ_on, [0.0, 5.5, 0.0], [2.0, 0.5, 0.1], 5.5, true)
+    gi_inject_point_bounce(mut occ_off, [0.0, 5.5, 0.0], [2.0, 0.5, 0.1], 5.5, false)
+    let bay1 = gi_probe_index(2, 0, 0)
+    assert occ_on[bay1].r[0] > 0.0 && occ_on[bay1].r[0] < occ_off[bay1].r[0] * 0.25
+
+    // Exact empty-volume second-bounce diffusion: transfers only to 6-connected neighbors.
+    let empty = [EMPTY_GI_PROBE; 40]
+    empty[center].g[0] = 4.0
+    gi_diffuse_second_bounce(mut empty)
+    let nb_up = gi_probe_index(2, 2, 0)
+    let far = gi_probe_index(0, 0, 1)
+    assert empty[nb_up].g[0] > 0.15
+    assert empty[nb_up].g[2] < -0.15 // incoming from -Y (below)
+    assert empty[far].g[0] == 0.0
+
+    // A full pass allocates nothing and leaves every channel with |L1| <= L0.
+    run_gi_pass_no_alloc(mut empty)
+    assert empty[center].r[0] > 0.0
+    for p in empty {
+        for sh in [p.r, p.g, p.b] {
+            assert sh[0] >= 0.0
+            assert (sh[1] * sh[1] + sh[2] * sh[2] + sh[3] * sh[3]).sqrt() <= sh[0] + 0.0001
+        }
+    }
+}
+
+test "the dynamic grid's uniforms put each probe on its texel" {
+    let scene = SceneUniforms.storybook_raw(0.0)
+    assert scene.gi_origin[3] == 1.0
+    for iz in 0..GI_GRID_Z {
+        for iy in 0..GI_GRID_Y {
+            for ix in 0..GI_GRID_X {
+                let pos = gi_probe_pos(ix, iy, iz)
+                let at: [u64; 3] = [ix, iy, iz]
+                let dims: [u64; 3] = [GI_GRID_X, GI_GRID_Y, GI_GRID_Z]
+                for axis in 0..3 {
+                    let t = (pos[axis] - scene.gi_origin[axis]) * scene.gi_inv_extent[axis]
+                    let uvw = t * scene.gi_dyn_scale[axis] + scene.gi_dyn_bias[axis]
+                    assert (uvw * dims[axis].to_f32() - (at[axis].to_f32() + 0.5)).abs() < 0.0001
+                }
+            }
+        }
+    }
+    assert GI_DYN_TEXTURE.width.to_u64() == GI_GRID_X && GI_DYN_TEXTURE.height.to_u64() == GI_GRID_Y
+    assert GI_DYN_TEXTURE.depth_or_layers.to_u64() == GI_GRID_Z
+}
+
+test "a probe grid's texture box centres the first and last probes on the edge texels" {
+    let b = gi_texture_box([39, 21, 1], [-11.88, 0.38, 2.0], [24.32, 12.8, 0.0])
+    // uvw of the first probe is half a texel, of the last one half a texel short of 1.
+    assert ((-11.88 - b.origin[0]) * b.inv_extent[0] - 0.5 / 39.0).abs() < 0.00001
+    assert ((-11.88 + 24.32 - b.origin[0]) * b.inv_extent[0] - 38.5 / 39.0).abs() < 0.00001
+    assert ((0.38 + 12.8 - b.origin[1]) * b.inv_extent[1] - 20.5 / 21.0).abs() < 0.00001
+    // A single layer is sampled wherever the point is.
+    assert b.inv_extent[2] == 0.0
+}
+
+priv fn occluder_bases(scene: SceneUniforms, slab: u64) -> Vec<f32> {
+    let packed = scene.contact_bins[slab / 4][slab % 4]
+    let bases: Vec<f32> = []
+    for i in (packed & 0xFF)..(packed >> 8) {
+        bases.push(scene.contact_ao[i.to_u64()][1])
+    }
+    bases
+}
+
+test "contact occluders are grouped so that each slab reaches every base that can shade it" {
+    let scene = SceneUniforms.storybook_raw(0.0)
+    // Floor contacts, two shelves, something below the first slab and something above the last.
+    let occluders: [[f32; 4]; 7] = [
+        [5.0, 3.9, 0.0, 0.5], [1.0, 0.0, 0.5, 1.2], [0.0, 7.1, 0.0, 0.1], [-1.0, 0.0, 0.5, 1.0],
+        [2.0, 4.3, 0.0, 0.4], [0.0, -3.0, 0.0, 0.3], [0.0, 40.0, 0.0, 0.3],
+    ]
+    assert scene.set_contact_occluders(occluders)
+    assert scene.contact_meta[0] == 7 && scene.contact_meta[1] == CONTACT_BINS.to_u32()
+    // Every occluder is kept exactly once, with 1 / r^2 in place of the radius.
+    let seen: f32 = 0.0
+    for i in 0..7 {
+        seen += scene.contact_ao[i][0]
+    }
+    assert seen == 7.0
+    for i in 0..7 {
+        let c = scene.contact_ao[i]
+        if c[0] == 5.0 { assert c[3] == 4.0 }
+        // Narrow occluders are widened to the least radius the shader draws.
+        if c[1] == 7.1 { assert (c[3] - 1.0 / (0.18 * 0.18)).abs() < 0.001 }
+    }
+    // A fragment looks up the slab of the lowest base that can shade it, 0.10 under it, and
+    // must find every base from there to 0.55 above it.
+    for step in 0..140 {
+        let y = -1.0 + step.to_f32() * 0.1
+        let lowest = y - 0.10
+        let slab_f = ((lowest - scene.contact_slab[0]) * scene.contact_slab[1]).floor()
+        let slab = if slab_f < 0.0 { 0 } else if slab_f > 15.0 { 15 } else { slab_f.to_u64() }
+        let found = occluder_bases(scene, slab)
+        for o in occluders {
+            if o[1] >= lowest && o[1] <= y + 0.55 { assert found.contains(o[1]) }
+        }
+        // And little else: nothing more than two slabs away.
+        for base in found {
+            if base > -0.4 && base < 12.0 { assert base > lowest - 0.8 && base < lowest + 1.6 }
+        }
+    }
+    assert occluder_bases(scene, 0).len() == 3 && occluder_bases(scene, 15).len() == 1
+
+    let many = [[0.0f32; 4]; 33]
+    let before = scene.contact_meta[0]
+    assert !scene.set_contact_occluders(many) && scene.contact_meta[0] == before
+    let none: [[f32; 4]; 0] = []
+    assert scene.set_contact_occluders(none) && scene.contact_meta[0] == 0
+    assert occluder_bases(scene, 0).is_empty()
+}
+
+test "oriented floor contacts retain their footprint in the lowest slab" {
+    let scene = SceneUniforms.storybook_raw(0.0)
+    let box = floor_contact(5.1, 0.5, 1.4, 0.75, -0.10)
+    assert scene.set_contact_occluders([[0.0, 4.0, 0.0, 1.0], box])
+    assert scene.contact_bins[0][0] == 256 && scene.contact_ao[0] == box
+    let width = (box[1] / 2048.0).floor()
+    assert (width / 1024.0 - 1.4).abs() < 0.001
+    assert (box[1] - width * 2048.0) / 1024.0 == 0.75
+    assert (box[3] + 2.0 + 0.09983342).abs() < 0.00001
+}

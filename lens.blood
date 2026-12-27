@@ -1,0 +1,426 @@
+/// The camera a frame is seen through, after the scene is drawn and resolved: metering and
+/// exposure, bloom, and the composite's tone curve and grade.
+namespace gpu_host
+
+/// The stops a metered luminance is held within, so that no pixel can leave a value in the
+/// adapted luminance that never decays.
+pub const EV_FLOOR: f32 = -16.0
+pub const EV_CEIL: f32 = 16.0
+
+/// Automatic exposure. A frame's luminance is metered as the mean of log2 luminance over
+/// the view, the adapted luminance follows that over time, and the exposure makes up for a
+/// share of how far the adapted luminance stands from the one the scene was lit for.
+@derive(Copy) pub struct Exposure {
+    /// What scene radiance is multiplied by while the adapted luminance is `ev_ref`.
+    pub key: f32
+    /// log2 of the metered luminance the scene's lighting was tuned at.
+    pub ev_ref: f32
+    /// The share of a departure from `ev_ref` the exposure makes up for: 0 holds `key`, 1
+    /// holds the metered average where it stands at `ev_ref`.
+    pub compensation: f32
+    /// The departure from `ev_ref`, in stops, is held within these two before it counts, so
+    /// that a dark scene stays dark and a bright one bright.
+    pub ev_min: f32
+    pub ev_max: f32
+    /// How fast the adapted luminance closes on the metered one, per second, when the scene
+    /// has brightened and when it has darkened.
+    pub speed_up: f32
+    pub speed_down: f32
+    /// How fast a metering sample's weight falls with its squared distance from the middle
+    /// of the view, in view sizes: 0 meters the whole view evenly.
+    pub centre: f32
+}
+
+/// What scene radiance is multiplied by when the adapted luminance is `2^ev`.
+pub fn Exposure.scale(x: Exposure, ev: f32) -> f32 {
+    let departure = std.f32.clamp(ev - x.ev_ref, x.ev_min, x.ev_max)
+    x.key * std.f32.exp2(-x.compensation * departure)
+}
+
+/// The share of the way to its goal a value closing on it at `speed` per second moves in
+/// `dt` seconds. Steps compose: two of half the time move as far as one of all of it.
+pub fn adapt_rate(speed: f32, dt: f32) -> f32 {
+    1.0 - std.f32.exp(-speed * dt)
+}
+
+/// The adapted log2 luminance `dt` seconds after it was `adapted`, with `metered` in view.
+/// The Luminance program computes the same from the rates `emit_luminance` hands it.
+pub fn Exposure.adapt(x: Exposure, adapted: f32, metered: f32, dt: f32) -> f32 {
+    let goal = std.f32.clamp(metered, EV_FLOOR, EV_CEIL)
+    let speed = if goal > adapted { x.speed_up } else { x.speed_down }
+    adapted + (goal - adapted) * adapt_rate(speed, dt)
+}
+
+/// Which of `T_LUM_A` and `T_LUM_B` holds the adapted luminance the last frame left, and
+/// whether it is one this frame may continue from.
+@repr(C) @derive(Copy) pub struct Metering {
+    priv written: u32
+    priv valid: u32
+    priv scene: u32
+}
+
+/// One frame's share of the luminance ping-pong: the target every draw of the frame reads
+/// its exposure from, the one the Luminance draw writes for the next frame, and whether
+/// `read` holds anything.
+@derive(Copy, Eq) pub struct MeterFrame {
+    pub read: u32
+    pub write: u32
+    pub valid: bool
+}
+
+pub fn Metering.new() -> Metering {
+    Metering { written: T_LUM_A, valid: 0, scene: 0 }
+}
+
+/// The frame after the last committed one, showing `scene`. A cut to another scene starts
+/// afresh, as nothing adapts across a cut.
+pub fn Metering.plan(m: Metering, scene: u32) -> MeterFrame {
+    let write = if m.written == T_LUM_A { T_LUM_B } else { T_LUM_A }
+    MeterFrame { read: m.written, write, valid: m.valid != 0 && m.scene == scene }
+}
+
+/// Records that the frame `plan` described was written in full.
+pub fn Metering.commit(mut m: Metering, scene: u32, frame: MeterFrame) {
+    m.written = frame.write
+    m.valid = 1
+    m.scene = scene
+}
+
+/// Forgets the adapted luminance: the next frame is exposed at `Exposure.key` and leaves
+/// its own metered luminance, unadapted, to the one after.
+pub fn Metering.restart(mut m: Metering) {
+    m.valid = 0
+}
+
+/// The bloom chain. The first downsample exposes the scene and lets through what is
+/// brighter than `threshold`, each further one halves it, and on the way back up each level
+/// is mixed into the one above, so the result is a weighted mean of the levels and holds
+/// no more light than the first one let through.
+@derive(Copy) pub struct Bloom {
+    /// The exposed radiance above which a pixel glows, and how wide the soft roll-in below
+    /// it is.
+    pub threshold: f32
+    pub knee: f32
+    /// Additional gain for highlights whose luminance clears the bright pass.
+    pub glint: f32
+    /// The share of what the threshold holds back that is let through all the same: 0
+    /// blooms highlights alone, 1 the whole scene, which makes the chain a diffusion filter.
+    pub floor: f32
+    /// The share each level takes from the wider one below it on the way back up. More
+    /// spreads the glow further.
+    pub scatter: f32
+    /// The radius of the upsample's tent filter, in texels of the level it enlarges.
+    pub radius: f32
+}
+
+/// The composite's tone curve and grade.
+@derive(Copy) pub struct Grade {
+    /// What the bloom chain and the scene under it are multiplied by before they are
+    /// added: `scene` below 1 with as much more `bloom` veils the scene in its own blur.
+    pub bloom: f32
+    pub scene: f32
+    /// The tone curve: 0 the ACES fit, 1 the AgX fit, between them a mix of the two.
+    pub agx: f32
+    /// What exposed radiance is multiplied by where it is dark and where it is bright,
+    /// before the tone curve: white balance and split tone.
+    pub shadow: [f32; 3]
+    pub highlight: [f32; 3]
+    /// The rest act on the encoded colour, in this order. `black` and `white` are the
+    /// encoded levels shown as 0 and 1.
+    pub black: f32
+    pub white: f32
+    /// Added to each channel in proportion to what it lacks of 1.
+    pub lift: [f32; 3]
+    /// The power each channel is raised to.
+    pub gamma: f32
+    /// The power of an S-curve through black, middle grey and white: above 1 steepens the
+    /// midtones and eases into both ends, so nothing clips.
+    pub contrast: f32
+    /// Distance of each colour from its own grey: 0 none, 1 unchanged.
+    pub saturation: f32
+    /// Saturation added to colours in proportion to how little they have.
+    pub vibrance: f32
+    /// The share of each colour replaced by its luma times `mono_tint`.
+    pub mono: f32
+    pub mono_tint: [f32; 3]
+}
+
+/// What the lens itself does to the image.
+@derive(Copy) pub struct Optics {
+    /// How much darker the corners are than the middle, 0 for none, and the power of the
+    /// distance from the middle that the darkening follows: 2 falls off evenly, more keeps
+    /// the middle clear and darkens the corners later and faster.
+    pub vignette: f32
+    pub vignette_falloff: f32
+    /// The shape the darkening follows: 0 the view's own oval, 1 a circle.
+    pub vignette_round: f32
+    /// Radial distortion: above 0 the middle bulges as through a barrel, below 0 the corners
+    /// are pulled out as on a pincushion. The image always fills the view.
+    pub distortion: f32
+    /// How far red and blue part from green at the corners, as a share of the view.
+    pub chromatic: f32
+    /// What the bloom chain is multiplied by and added a second time: the red glow light
+    /// leaves in film when it scatters back off the base.
+    pub halation: [f32; 3]
+}
+
+/// What a tape and the heads that read it do to the picture before it is graded.
+@derive(Copy) pub struct Tape {
+    /// How far colour trails behind brightness along a line, as a share of the view's width.
+    pub bleed: f32
+    /// The share of each line taken from the lines above and below it, as the two fields of
+    /// an interlaced picture soften one another.
+    pub interlace: f32
+    /// How far a line strays sideways, as a share of the view's width, the count of lines
+    /// that stray on their own, and where the slow wobble of the whole picture stands.
+    pub jitter: f32
+    pub lines: f32
+    pub phase: f32
+    /// The share of the view's height at its foot where the heads change over, and how far
+    /// that band is torn sideways.
+    pub head_height: f32
+    pub head_shift: f32
+    /// How far detail along a line is boosted past what was there, which rings either side
+    /// of an edge.
+    pub peaking: f32
+}
+
+/// What lies on the surface of the picture, drawn last of all: after FXAA when it runs, so
+/// that it neither smears grain nor takes it for edges.
+@derive(Copy) pub struct Film {
+    /// How far the whole frame has slipped in the gate, as a share of the view.
+    pub weave: [f32; 2]
+    /// Grain's strength in encoded levels, the size of a grain in pixels, which of the
+    /// frames of grain this is, and how far grain keeps to the midtones: 0 is even.
+    pub grain: f32
+    pub grain_size: f32
+    pub grain_seed: f32
+    pub grain_response: f32
+    /// How dark the gap between scanlines is, and how many lines the view holds.
+    pub scanlines: f32
+    pub scan_count: f32
+    /// The chance that a cell of the frame holds a speck of dust and that a scratch runs
+    /// down it, and which of the film's frames this is.
+    pub dust: f32
+    pub scratches: f32
+    pub seed: f32
+    /// The width of the gate's soft dark edge and the height of each letterbox bar, as
+    /// shares of the view.
+    pub gate: f32
+    pub letterbox: f32
+}
+
+/// Everything that decides how a resolved frame is shown.
+@derive(Copy) pub struct Look {
+    pub exposure: Exposure
+    pub bloom: Bloom
+    pub grade: Grade
+    pub optics: Optics
+    pub tape: Tape
+    pub film: Film
+    pub focus: Focus
+}
+
+/// A number from 0 up to 1 that depends on three whole numbers alone: `hash3i` of the
+/// shaders, which take the numbers as signed and hash their bits.
+@overflow(wrap) pub fn shader_hash(x: u32, y: u32, z: u32) -> f32 {
+    let n = x * 374761393 + y * 668265263 + z * 2147483647
+    n = (n ^ (n >> 13)) * 1274126177
+    n = n ^ (n >> 16)
+    (n & 0x00ffffff).to_f32() * (1.0 / 16777216.0)
+}
+
+// The bits of a whole number that may be negative, as the shaders hash them.
+priv fn hash_bits(n: f32) -> u32 {
+    (n.to_i64() & 0xFFFFFFFF).to_u32()
+}
+
+/// Whether the look shows any point of the frame somewhere else than where it was drawn:
+/// its film weaves in the gate, its lens distorts or its tape's lines stray.
+pub fn Look.moves_picture(look: Look) -> bool {
+    look.film.weave[0] != 0.0 || look.film.weave[1] != 0.0 || look.optics.distortion != 0.0 || look.tape.jitter > 0.0
+}
+
+/// The composite's source coordinates before sampling, for a frame `across` times as
+/// wide as it is high. For picking, clamp the result to the source's texel centres
+/// as the sampler does. A stationary look gives `uv` back.
+///
+/// This is the composite fragment shader's own arithmetic, in its order: the weave, the
+/// distortion about the middle, then each line's stray, the picture's wobble and the tear
+/// of the head-switch band. The two change together.
+pub fn Look.source(look: Look, across: f32, uv: [f32; 2]) -> [f32; 2] {
+    if !look.moves_picture() { return uv }
+    let tape = look.tape
+    let at: [f32; 2] = [uv[0] + look.film.weave[0], uv[1] + look.film.weave[1]]
+    let distortion = look.optics.distortion
+    if distortion != 0.0 {
+        let off: [f32; 2] = [at[0] - 0.5, at[1] - 0.5]
+        let corner = 0.25 * (across * across + 1.0)
+        let x = off[0] * across
+        let reach = (x * x + off[1] * off[1]) / corner
+        let k = (1.0 + distortion * reach) / (1.0 + std.f32.max(distortion, 0.0))
+        at = [0.5 + off[0] * k, 0.5 + off[1] * k]
+    }
+    if tape.jitter > 0.0 {
+        let line = hash_bits(std.f32.floor(at[1] * tape.lines))
+        let seed = hash_bits(look.film.seed)
+        at[0] += tape.jitter * (shader_hash(line, seed, 7) - 0.5 + 1.5 * std.f32.sin(at[1] * 9.0 + tape.phase))
+        if at[1] > 1.0 - tape.head_height {
+            let band = (at[1] - (1.0 - tape.head_height)) / std.f32.max(tape.head_height, 1.0e-5)
+            at[0] += tape.head_shift * band * band * (0.6 + 0.4 * shader_hash(line, seed, 13))
+        }
+    }
+    at
+}
+
+/// Post draws `emit_bloom` appends.
+pub const BLOOM_DRAWS: u32 = BLOOM_LEVELS * 2 - 1
+
+// Lanes 2 and 3 of every draw that exposes the scene.
+priv fn expose(mut params: PostParams, x: Exposure, meter: MeterFrame) {
+    params.v[2] = [x.key, x.ev_ref, x.compensation, if meter.valid { 1.0 } else { 0.0 }]
+    params.v[3][0] = x.ev_min
+    params.v[3][1] = x.ev_max
+}
+
+// Lanes 13 to 15 of the draw that writes the drawable, be it the composite or FXAA.
+priv fn surface(mut params: PostParams, cfg: RenderConfig, film: Film) {
+    let out = cfg.target(T_OUTPUT)
+    params.v[13] = [film.grain, film.grain_size, film.grain_seed, film.grain_response]
+    params.v[14] = [film.scanlines, film.scan_count, film.dust, film.scratches]
+    params.v[15] = [film.seed, film.gate, film.letterbox, out.width.to_f32() / out.height.to_f32()]
+}
+
+/// Appends the bloom chain of `source`: `BLOOM_LEVELS` downsamples through `T_BLOOM_0..`,
+/// the first of which exposes the scene by `meter.read` and applies the threshold, then
+/// the upsamples that mix each level into the one above, down to `T_BLOOM_0`. Every
+/// level's alpha holds the mean log2 luminance of the unexposed scene under it, which the
+/// upsamples leave alone. Returns false, writing nothing, without room for all
+/// `BLOOM_DRAWS`.
+pub fn emit_bloom(
+    cfg: RenderConfig
+    source: u32
+    meter: MeterFrame
+    look: Look
+    mut out_cmds: [GpuCmd]
+    mut out_post: [PostParams]
+    mut cmd_len: u64
+    mut post_len: u64
+) -> bool {
+    if !post_room(BLOOM_DRAWS.to_u64(), out_cmds, out_post, cmd_len, post_len) { return false }
+    let bloom = look.bloom
+    let from = source
+    for level in 0..BLOOM_LEVELS {
+        let to = T_BLOOM_0 + level
+        let size = cfg.target(from)
+        let params = PostParams.zeroed()
+        params.v[0] = [1.0 / size.width.to_f32(), 1.0 / size.height.to_f32(), 0.0, 0.0]
+        let sources = post_sources(from, T_NONE, T_NONE, T_NONE)
+        if level == 0 {
+            params.v[0][2] = bloom.threshold
+            params.v[0][3] = bloom.knee
+            params.v[1] = [1.0, bloom.floor, bloom.glint, 0.0]
+            expose(mut params, look.exposure, meter)
+            sources = post_sources(from, meter.read, T_NONE, T_NONE)
+        }
+        assert emit_post(.BloomDown, to, sources, POST_BLEND_REPLACE, params, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+        from = to
+    }
+    for step in 1..BLOOM_LEVELS {
+        let small = T_BLOOM_0 + BLOOM_LEVELS - step
+        let size = cfg.target(small)
+        let params = PostParams.zeroed()
+        params.v[0] = [bloom.radius / size.width.to_f32(), bloom.radius / size.height.to_f32(), bloom.scatter, 0.0]
+        let sources = post_sources(small, T_NONE, T_NONE, T_NONE)
+        assert emit_post(.BloomUp, small - 1, sources, POST_BLEND_OVER | POST_LOAD, params, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+    }
+    true
+}
+
+/// Appends the draw that meters the frame and steps the adapted luminance: it reads the
+/// smallest bloom level's alpha and `meter.read` and writes `meter.write`, `dt` seconds on.
+/// It follows `emit_bloom`. Returns false, writing nothing, when storage is full.
+pub fn emit_luminance(
+    meter: MeterFrame
+    exposure: Exposure
+    dt: f32
+    mut out_cmds: [GpuCmd]
+    mut out_post: [PostParams]
+    mut cmd_len: u64
+    mut post_len: u64
+) -> bool {
+    let params = PostParams.zeroed()
+    params.v[0] = [
+        if meter.valid { 1.0 } else { 0.0 },
+        adapt_rate(exposure.speed_up, dt),
+        adapt_rate(exposure.speed_down, dt),
+        exposure.centre,
+    ]
+    let sources = post_sources(T_BLOOM_0 + BLOOM_LEVELS - 1, meter.read, T_NONE, T_NONE)
+    emit_post(.Luminance, meter.write, sources, POST_BLEND_REPLACE, params, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+}
+
+/// Appends the composite of `scene` and the bloom chain into `dst`, exposed by
+/// `meter.read`. `sharpen` above 0 sharpens the scene by that much first. With an open
+/// `look.focus` it reads the picture `emit_dof` left, which must come before it. With
+/// `luma_alpha` it writes the luma of the encoded colour to alpha, which FXAA reads, and
+/// leaves `look.film`'s surface to `emit_fxaa`. Returns false, writing nothing, when
+/// storage is full.
+pub fn emit_composite(
+    cfg: RenderConfig
+    scene: u32
+    dst: u32
+    meter: MeterFrame
+    look: Look
+    sharpen: f32
+    luma_alpha: bool
+    mut out_cmds: [GpuCmd]
+    mut out_post: [PostParams]
+    mut cmd_len: u64
+    mut post_len: u64
+) -> bool {
+    let source = cfg.target(scene)
+    let grade = look.grade
+    let optics = look.optics
+    let tape = look.tape
+    let params = PostParams.zeroed()
+    let dof = if look.focus.open() { look.focus.result() } else { T_NONE }
+    params.v[0] = [grade.bloom, grade.scene, sharpen, if look.focus.open() { look.focus.blend } else { 0.0 }]
+    params.v[1] = [if luma_alpha { 1.0 } else { 0.0 }, 0.0, 1.0 / source.width.to_f32(), 1.0 / source.height.to_f32()]
+    expose(mut params, look.exposure, meter)
+    params.v[3][2] = grade.agx
+    params.v[3][3] = grade.gamma
+    params.v[4] = [grade.contrast, grade.saturation, grade.vibrance, grade.mono]
+    params.v[5] = [grade.shadow[0], grade.shadow[1], grade.shadow[2], grade.black]
+    params.v[6] = [grade.highlight[0], grade.highlight[1], grade.highlight[2], grade.white]
+    params.v[7] = [grade.lift[0], grade.lift[1], grade.lift[2], tape.interlace]
+    params.v[8] = [grade.mono_tint[0], grade.mono_tint[1], grade.mono_tint[2], tape.bleed]
+    params.v[9] = [optics.distortion, optics.chromatic, optics.vignette, optics.vignette_falloff]
+    params.v[10] = [optics.halation[0], optics.halation[1], optics.halation[2], optics.vignette_round]
+    params.v[11] = [look.film.weave[0], look.film.weave[1], tape.jitter, tape.phase]
+    params.v[12] = [tape.head_height, tape.head_shift, tape.lines, tape.peaking]
+    surface(mut params, cfg, look.film)
+    let sources = post_sources(scene, T_BLOOM_0, dof, meter.read)
+    emit_post(.Composite, dst, sources, POST_BLEND_REPLACE, params, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+}
+
+/// Appends FXAA from `T_LDR`, the composite with luma in alpha, into `dst`, with `film`'s
+/// surface over the filtered picture. Returns false, writing nothing, when storage is full.
+pub fn emit_fxaa(
+    cfg: RenderConfig
+    dst: u32
+    fxaa: Fxaa
+    film: Film
+    mut out_cmds: [GpuCmd]
+    mut out_post: [PostParams]
+    mut cmd_len: u64
+    mut post_len: u64
+) -> bool {
+    let size = cfg.target(T_LDR)
+    let params = PostParams.zeroed()
+    params.v[0] = [1.0 / size.width.to_f32(), 1.0 / size.height.to_f32(), 0.0, 0.0]
+    params.v[1] = [fxaa.subpix, fxaa.edge_threshold, fxaa.edge_threshold_min, 0.0]
+    surface(mut params, cfg, film)
+    let sources = post_sources(T_LDR, T_NONE, T_NONE, T_NONE)
+    emit_post(.Fxaa, dst, sources, POST_BLEND_REPLACE, params, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+}

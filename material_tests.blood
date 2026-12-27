@@ -1,0 +1,236 @@
+namespace gpu_host
+
+priv const ALL_SETS: [MaterialSet; 5] = [.Item, .Shell, .Painted, .Wire, .Rug]
+
+priv fn has_layer(m: Material, layer: u32) -> bool {
+    m.relief[0] == layer.to_f32()
+}
+
+test "the material table's layout" {
+    assert std.mem.size_of<Material>() == MATERIAL_SIZE.to_u64() && MATERIAL_SIZE == 96
+    assert std.mem.align_of<Material>() == 4
+    assert MATERIAL_ROWS == MATERIAL_SETS * FINISH_COUNT
+    assert material_table().len() == MATERIAL_ROWS.to_u64()
+    assert ALL_SETS.len() == MATERIAL_SETS.to_u64()
+    for at in 0..ALL_SETS.len() {
+        let set = ALL_SETS[at]
+        assert set.index() == at.to_u32()
+        assert set.flags() == at.to_u32() << 8
+        // The set leaves the flag bits below it alone and fits the bits it is given.
+        assert (set.flags() & RECEIVE_SHADOW) == 0
+        assert set.index() < (1 << MATERIAL_SET_BITS)
+        assert material_row(set, FINISH_MIRROR) == at.to_u32() * 20 + 19
+    }
+    assert MaterialSet.Item.flags() == 0
+    // The flag for boards that stand is the bit above the set's, where the shaders read it.
+    assert GRAIN_STANDS == 1 << (MATERIAL_SET_SHIFT + MATERIAL_SET_BITS)
+}
+
+test "every material is physically plausible" {
+    let table = material_table()
+    for row in 0..table.len() {
+        let m = table[row]
+        let roughness = m.surface[0]
+        let metallic = m.surface[1]
+        assert roughness >= 0.03 && roughness <= 1.0
+        assert metallic >= 0.0 && metallic <= 1.0
+        // Dielectrics reflect 2 to 8 percent head on: water to gemstone.
+        assert m.surface[2] >= 0.02 && m.surface[2] <= 0.085
+        assert m.surface[3] >= 1.0 && m.surface[3] <= 2.0
+        let coat = m.layers[0]
+        assert coat >= 0.0 && coat <= 1.0
+        // A coat is a smooth film: it is never rougher than what it covers.
+        if coat > 0.0 { assert m.layers[1] >= 0.03 && m.layers[1] < roughness }
+        assert m.layers[2] >= 0.0 && m.layers[2] <= 1.0
+        assert m.layers[3] >= 0.0 && m.layers[3] <= 0.6
+        // Metal neither wears a fabric's sheen nor lets light through.
+        if metallic > 0.5 { assert m.layers[2] == 0.0 && m.layers[3] == 0.0 }
+        let layer = m.relief[0]
+        assert layer == NO_SURFACE_LAYER || (layer >= 0.0 && layer < SURFACE_LAYERS.to_f32() && layer == layer.floor())
+        assert m.relief[1] > 0.0 && m.relief[2] > 0.0
+        assert m.relief[3] >= 0.0 && m.relief[3] <= 2.0
+        if layer == NO_SURFACE_LAYER { assert m.relief[3] == 0.0 && m.detail[0] == 0.0 && m.detail[1] == 0.0 && m.detail[2] == 0.0 }
+        assert m.detail[0] >= 0.0 && m.detail[0] <= 1.0
+        assert m.detail[1] >= 0.0 && m.detail[1] <= 1.0
+        assert m.detail[2] >= 0.0 && m.detail[2] <= 1.0
+        assert m.detail[3] == EFFECT_NONE || m.detail[3] == EFFECT_BOIL || m.detail[3] == EFFECT_SPARKLE || m.detail[3] == EFFECT_BOARDS
+        for lane in 0u64..4 {
+            assert m.glow[lane] >= 0.0 && m.glow[lane] <= 1.5
+        }
+        assert m.color[0] > 0.5 && m.color[0] <= 1.5
+        assert m.color[1] > 0.5 && m.color[1] <= 1.5
+        assert m.color[2] > 0.0 && m.color[2] <= m.color[3] && m.color[3] <= 1.0
+    }
+}
+
+test "finishes read as what they are named for" {
+    for finish in [FINISH_GOLD, FINISH_SILVER, FINISH_COPPER, FINISH_MIRROR] {
+        let metal = material(.Item, finish)
+        assert metal.surface[1] == 1.0 && metal.layers[0] == 0.0
+        assert metal.surface[0] <= 0.35
+    }
+    assert material(.Item, FINISH_MIRROR).surface[0] < material(.Item, FINISH_SILVER).surface[0]
+    assert material(.Item, FINISH_IRON).surface[0] > material(.Item, FINISH_GOLD).surface[0]
+    // Polished metal catches more of the room than a lacquer does.
+    for finish in [FINISH_GOLD, FINISH_COPPER] {
+        let metal = material(.Item, finish)
+        assert metal.surface[3] > material(.Item, FINISH_GLOSS).surface[3]
+        assert metal.glow[0] > 2.0 * metal.glow[1] && metal.glow[1] > 0.0
+    }
+
+    // Glass and acrylic are the see-through finishes, with the reflectance of their index.
+    let glass = material(.Item, FINISH_GLASS)
+    assert (glass.surface[2] - 0.04).abs() < 1.0e-6 && glass.surface[1] == 0.0
+    assert glass.color[2] < 0.2 && glass.color[3] > glass.color[2] && glass.color[3] < 1.0
+    for finish in 0..FINISH_COUNT {
+        let see_through = finish == FINISH_GLASS || finish == FINISH_ACRYLIC
+        assert (material(.Item, finish).color[2] < 1.0) == see_through
+    }
+    // Blown glass is drawn with a bright silhouette, and a slab of acrylic, whose faces are
+    // seen edge on across their whole width, with little of one.
+    assert glass.glow[2] >= 1.0 && material(.Item, FINISH_ACRYLIC).glow[2] < 0.25 * glass.glow[2]
+    assert material(.Item, FINISH_ACRYLIC).color[2] < 0.03
+    assert material(.Item, FINISH_ACRYLIC).color[3] < glass.color[3]
+    assert material(.Item, FINISH_LIQUID).surface[2] < glass.surface[2]
+    assert material(.Item, FINISH_CRYSTAL).surface[2] > glass.surface[2]
+
+    // Light wraps round and shines through wax, liquid and crystal, and nothing else.
+    for finish in 0..FINISH_COUNT {
+        let soft = finish == FINISH_WAX || finish == FINISH_LIQUID || finish == FINISH_CRYSTAL
+        assert (material(.Item, finish).layers[3] > 0.0) == soft
+    }
+    assert material(.Item, FINISH_LIQUID).detail[3] == EFFECT_BOIL
+    assert material(.Item, FINISH_CRYSTAL).detail[3] == EFFECT_SPARKLE
+    assert material(.Item, FINISH_PEARL).glow[3] == 1.0 && material(.Item, FINISH_GLOSS).glow[3] == 0.0
+
+    // Lacquer and glaze are a clear coat over a satin base.
+    let gloss = material(.Item, FINISH_GLOSS)
+    assert gloss.layers[0] >= 0.5 && gloss.layers[1] <= 0.15 && gloss.surface[0] > gloss.layers[1]
+    assert material(.Item, FINISH_MATTE).layers[0] == 0.0
+
+    // Fabric has sheen and a weave, and is as rough as anything.
+    let cloth = material(.Item, FINISH_CLOTH)
+    assert cloth.layers[2] > 0.0 && cloth.layers[0] == 0.0 && cloth.surface[0] >= 0.9
+    assert has_layer(cloth, SURFACE_WEAVE)
+    for finish in 0..FINISH_COUNT {
+        assert (material(.Item, finish).layers[2] > 0.0) == (finish == FINISH_CLOTH || finish == FINISH_STONE)
+    }
+
+    assert material(.Item, FINISH_STONE).layers[2] < cloth.layers[2]
+    assert has_layer(material(.Item, FINISH_WOOD), SURFACE_GRAIN)
+    assert has_layer(material(.Item, FINISH_LEATHER), SURFACE_LEATHER)
+    assert has_layer(material(.Item, FINISH_STONE), SURFACE_STONE)
+    assert has_layer(material(.Item, FINISH_PAPER), SURFACE_PAPER)
+    assert has_layer(material(.Item, FINISH_GOLD), SURFACE_METAL)
+    assert material(.Item, FINISH_GLASS).relief[0] == NO_SURFACE_LAYER
+    assert material(.Item, FINISH_WAX).relief[0] == NO_SURFACE_LAYER
+    // A layer is drawn at the size it was generated for unless a material scales it.
+    let wood = material(.Item, FINISH_WOOD)
+    assert wood.relief[1] == 1.0 / SURFACE_TILE[SURFACE_GRAIN.to_u64()][0] && wood.relief[3] > 1.0
+}
+
+test "a set changes only the finishes it gives a meaning to" {
+    let wall = material(.Shell, FINISH_MATTE)
+    assert has_layer(wall, SURFACE_PLASTER)
+    assert wall.surface[0] > material(.Item, FINISH_MATTE).surface[0] && wall.layers[0] == 0.0
+    // One repeat of the plaster is wider than half the wall is high.
+    assert 1.0 / wall.relief[1] > 6.4
+    // The wainscot's joinery is painted smooth: none of the wall's plaster is on it.
+    let joinery = material(.Shell, FINISH_GLOSS)
+    assert has_layer(joinery, SURFACE_GRAIN) && joinery.surface[0] < wall.surface[0] && joinery.layers[0] == 0.0
+    // A shell's timber is floorboards where it is laid as a floor, and nothing else is.
+    assert has_layer(material(.Shell, FINISH_WOOD), SURFACE_GRAIN)
+    for set in ALL_SETS {
+        for finish in 0..FINISH_COUNT {
+            assert (material(set, finish).detail[3] == EFFECT_BOARDS) == (set == .Shell && finish == FINISH_WOOD)
+        }
+    }
+    // A wall's gilt is paint, part metal, so that it stays gold facing a dim room.
+    let gilt = material(.Shell, FINISH_GOLD).surface[1]
+    assert gilt > 0.0 && gilt < 1.0
+
+    // The layers over a room's boards and the hollows of its plaster take light from them,
+    // which their gain gives back, the boards' the more.
+    let boards = material(.Shell, FINISH_WOOD)
+    assert boards.color[0] > wall.color[0] && wall.color[0] > 1.0
+    assert material(.Item, FINISH_WOOD).color[0] == 1.0
+
+    let shelf = material(.Painted, FINISH_MATTE)
+    assert has_layer(shelf, SURFACE_GRAIN) && shelf.surface[0] < wall.surface[0]
+    assert shelf.color[0] > 1.0 && shelf.color[0] < boards.color[0]
+    let frame = material(.Painted, FINISH_GLOSS)
+    // The frame is painted tube, which has no grain to show.
+    assert has_layer(frame, SURFACE_PAPER) && frame.detail[1] > 0.0
+    assert frame.surface[0] > material(.Item, FINISH_GLOSS).surface[0] && frame.layers[0] == 0.0
+    // The paint keeps the long grain and covers the fine cuts. Exposed
+    // joinery shows both, with a lighter fine grain than the shelf.
+    let timber = material(.Item, FINISH_WOOD)
+    assert joinery.relief[3] > shelf.relief[3] && joinery.relief[3] < timber.relief[3]
+    assert joinery.detail[2] == 0.0 && timber.detail[2] > 0.0 && timber.detail[2] < shelf.detail[2]
+    assert material(.Wire, FINISH_GLOSS).relief[0] == NO_SURFACE_LAYER && material(.Wire, FINISH_GLOSS).layers[0] == 0.0
+
+    // The rug's weave is several times coarser than a hat's, with less sheen at grazing angles.
+    let rug = material(.Rug, FINISH_CLOTH)
+    let cloth = material(.Item, FINISH_CLOTH)
+    assert has_layer(rug, SURFACE_WEAVE) && rug.relief[1] * 3.0 < cloth.relief[1]
+    assert rug.layers[2] > 0.0 && rug.layers[2] < cloth.layers[2]
+    // Its sheen greys it, which its saturation makes up for.
+    assert rug.color[1] > 1.0 && cloth.color[1] == 1.0
+
+    // Finishes a set says nothing about are the item's.
+    for set in ALL_SETS {
+        for finish in [FINISH_GLASS, FINISH_SILVER, FINISH_LEATHER, FINISH_MIRROR] {
+            assert material(set, finish).surface == material(.Item, finish).surface
+            assert material(set, finish).relief == material(.Item, finish).relief
+        }
+    }
+}
+
+test "scene uniforms carry the table and the specular tuning" {
+    let scene = SceneUniforms.storybook_raw(0.3)
+    assert scene.specular[0] == [SPECULAR.sharp_below, SPECULAR.soft_above, SPECULAR.soft_gain, SPECULAR.light_alpha]
+    assert scene.specular[1] == [SPECULAR.highlight_floor, SPECULAR.matte_above, 0.0, 0.0]
+    assert SPECULAR.sharp_below < SPECULAR.soft_above && SPECULAR.soft_above <= 1.0 && SPECULAR.soft_gain > 0.0
+    assert SPECULAR.light_alpha >= BRDF_MIN_ALPHA && SPECULAR.light_alpha < 0.3
+    // The key by day shows in the roughest lobe, and a mirror shows every light.
+    assert SPECULAR.highlight_floor > 0.0 && 2.0 * SPECULAR.highlight_floor < SceneUniforms.storybook_raw(0.0).key_color[1]
+    for set in ALL_SETS {
+        for finish in 0..FINISH_COUNT {
+            let got = scene.materials[material_row(set, finish).to_u64()]
+            let want = material(set, finish)
+            assert got.surface == want.surface && got.layers == want.layers && got.relief == want.relief
+            assert got.detail == want.detail && got.glow == want.glow && got.color == want.color
+        }
+    }
+    // Plaster, paper and cloth take no highlights. Polished, waxed and worked surfaces do,
+    // however rough the body under a coat is.
+    assert !SPECULAR.highlights(material(.Shell, FINISH_MATTE)) && !SPECULAR.highlights(material(.Item, FINISH_PAPER))
+    assert !SPECULAR.highlights(material(.Rug, FINISH_CLOTH)) && !SPECULAR.highlights(material(.Item, FINISH_STONE))
+    assert SPECULAR.highlights(material(.Shell, FINISH_WOOD)) && SPECULAR.highlights(material(.Painted, FINISH_GLOSS))
+    assert SPECULAR.highlights(material(.Item, FINISH_WOOD)) && SPECULAR.highlights(material(.Item, FINISH_LEATHER))
+    assert SPECULAR.highlights(material(.Item, FINISH_MATTE)) && SPECULAR.highlights(material(.Painted, FINISH_MATTE))
+    for finish in [FINISH_GLASS, FINISH_LIQUID, FINISH_CRYSTAL, FINISH_WAX, FINISH_GOLD, FINISH_SILVER, FINISH_COPPER, FINISH_IRON, FINISH_PEARL, FINISH_MIRROR] {
+        assert SPECULAR.highlights(material(.Item, finish))
+    }
+    // Lighting does not change what things are made of.
+    let night = SceneUniforms.storybook_raw(1.0)
+    assert night.materials[material_row(.Rug, FINISH_CLOTH).to_u64()].relief == scene.materials[material_row(.Rug, FINISH_CLOTH).to_u64()].relief
+}
+
+test "any material made matte has no lobe of its own, and one laid flat only loses its slopes" {
+    for set in ALL_SETS {
+        for finish in 0..FINISH_COUNT {
+            let m = material(set, finish)
+            let matte = m.matte()
+            assert !SPECULAR.highlights(matte) && matte.surface == [1.0, 0.0, 0.04, 0.0] && matte.layers == [0.0; 4]
+            assert matte.relief == m.relief && matte.color == m.color && matte.glow[3] == 0.0
+            assert matte.glow[0] == m.glow[0] && matte.glow[1] == m.glow[1] && matte.glow[2] == m.glow[2]
+            assert matte.detail[3] == if m.detail[3] == EFFECT_SPARKLE { EFFECT_NONE } else { m.detail[3] }
+            let flat = m.flat()
+            assert flat.relief == [m.relief[0], m.relief[1], m.relief[2], 0.0]
+            assert flat.surface == m.surface && flat.layers == m.layers && flat.detail == m.detail
+            assert flat.glow == m.glow && flat.color == m.color
+            assert SPECULAR.highlights(flat) == SPECULAR.highlights(m)
+        }
+    }
+}

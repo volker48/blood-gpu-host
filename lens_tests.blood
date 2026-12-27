@@ -1,0 +1,506 @@
+namespace gpu_host
+
+priv const EXPOSURE: Exposure = Exposure {
+    key: 1.04, ev_ref: -2.0, compensation: 0.5, ev_min: -1.5, ev_max: 1.0, speed_up: 3.0, speed_down: 1.0, centre: 3.0,
+}
+
+priv const LOOK: Look = Look {
+    exposure: EXPOSURE,
+    bloom: Bloom { threshold: 1.05, knee: 0.45, glint: 0.5, floor: 0.25, scatter: 0.65, radius: 1.5 },
+    grade: Grade {
+        bloom: 0.45, scene: 0.9, agx: 0.5, shadow: [0.95, 0.97, 1.06], highlight: [1.05, 0.99, 0.92],
+        black: 0.02, white: 0.98, lift: [0.01, 0.02, 0.03], gamma: 1.1, contrast: 1.2, saturation: 0.8,
+        vibrance: 0.3, mono: 0.6, mono_tint: [0.9, 1.0, 1.1],
+    },
+    optics: Optics {
+        vignette: 0.11, vignette_falloff: 2.0, vignette_round: 0.5, distortion: 0.03, chromatic: 0.002,
+        halation: [0.12, 0.05, 0.02],
+    },
+    tape: Tape { bleed: 0.004, interlace: 0.5, jitter: 0.001, lines: 240.0, phase: 1.5, head_height: 0.03, head_shift: 0.014, peaking: 0.6 },
+    film: FILM,
+    focus: FOCUS_CLOSED,
+}
+
+priv const FILM: Film = Film {
+    weave: [0.001, -0.002], grain: 0.07, grain_size: 1.8, grain_seed: 7.0, grain_response: 0.7, scanlines: 0.2,
+    scan_count: 240.0, dust: 0.1, scratches: 0.35, seed: 9.0, gate: 0.02, letterbox: 0.085,
+}
+
+priv const METER: MeterFrame = MeterFrame { read: T_LUM_A, write: T_LUM_B, valid: true }
+
+test "exposure holds the key at the reference and makes up for a clamped share of a departure" {
+    assert EXPOSURE.scale(-2.0) == 1.04
+    // A stop brighter than the reference is half made up for: the image stays half a stop brighter.
+    assert close(EXPOSURE.scale(-1.0), 1.04 / std.f32.sqrt(2.0), 0.0001)
+    assert close(EXPOSURE.scale(-3.0), 1.04 * std.f32.sqrt(2.0), 0.0001)
+    // Past the clamps nothing more is made up for, so a dark scene stays dark and a bright one bright.
+    assert EXPOSURE.scale(-1.0) == EXPOSURE.scale(5.0)
+    assert close(EXPOSURE.scale(-3.5), 1.04 * std.f32.exp2(0.75), 0.0001)
+    assert EXPOSURE.scale(-3.5) == EXPOSURE.scale(-12.0)
+    // Without compensation the exposure is the key whatever is metered.
+    let fixed = Exposure {
+        key: 0.7, ev_ref: 0.0, compensation: 0.0, ev_min: -4.0, ev_max: 4.0, speed_up: 1.0, speed_down: 1.0, centre: 0.0,
+    }
+    assert fixed.scale(-3.0) == 0.7 && fixed.scale(3.0) == 0.7
+    // Brighter scenes are never exposed more.
+    let last = EXPOSURE.scale(-8.0)
+    for step in 0u32..64 {
+        let now = EXPOSURE.scale(-8.0 + step.to_f32() * 0.25)
+        assert now <= last
+        last = now
+    }
+}
+
+test "the adapted luminance closes on the metered one at its own speed each way, whatever the frame rate" {
+    // No time, no change. A second at speed s leaves 1/e^s of the gap.
+    assert EXPOSURE.adapt(-2.0, 1.0, 0.0) == -2.0
+    assert close(EXPOSURE.adapt(-2.0, 1.0, 1.0), 1.0 - 3.0 * std.f32.exp(-3.0), 0.0001)
+    assert close(EXPOSURE.adapt(1.0, -2.0, 1.0), -2.0 + 3.0 * std.f32.exp(-1.0), 0.0001)
+    // The eye closes on a brighter view faster than on a darker one.
+    let brighter = EXPOSURE.adapt(0.0, 1.0, 0.1)
+    let darker = EXPOSURE.adapt(0.0, -1.0, 0.1)
+    assert brighter > 0.0 && darker < 0.0 && brighter > -darker
+    // It never overshoots and never leaves the span between where it was and its goal.
+    for dt in [0.001f32, 1.0 / 120.0, 1.0 / 60.0, 0.1, 1.0, 100.0] {
+        let up = EXPOSURE.adapt(-3.0, 2.0, dt)
+        let down = EXPOSURE.adapt(2.0, -3.0, dt)
+        assert up > -3.0 && up <= 2.0 && down < 2.0 && down >= -3.0
+    }
+    assert close(EXPOSURE.adapt(-3.0, 2.0, 100.0), 2.0, 0.0001)
+
+    // A step response sampled at 30, 60 and 120 frames a second lands in the same place.
+    let rates = [30u32, 60, 120]
+    let results = [0.0f32; 3]
+    for i in 0u64..3 {
+        let adapted: f32 = -4.0
+        for _ in 0..rates[i] {
+            adapted = EXPOSURE.adapt(adapted, 1.5, 1.0 / rates[i].to_f32())
+        }
+        results[i] = adapted
+    }
+    assert close(results[0], results[1], 0.001) && close(results[1], results[2], 0.001)
+    assert close(results[1], 1.5 - 5.5 * std.f32.exp(-3.0), 0.001)
+
+    // A metered value outside what a scene can hold is held at the edge.
+    assert EXPOSURE.adapt(0.0, 1.0e9, 100.0) <= EV_CEIL
+    assert EXPOSURE.adapt(0.0, -1.0e9, 100.0) >= EV_FLOOR
+    assert adapt_rate(0.0, 1.0) == 0.0 && adapt_rate(3.0, 0.0) == 0.0
+    assert close(adapt_rate(2.0, 0.5), 1.0 - std.f32.exp(-1.0), 0.00001)
+}
+
+test "the luminance ping-pong alternates, and a restart or a cut starts afresh" {
+    let metering = Metering.new()
+    let first = metering.plan(0)
+    assert !first.valid && first.read != first.write
+    assert (first.read == T_LUM_A || first.read == T_LUM_B) && (first.write == T_LUM_A || first.write == T_LUM_B)
+    // A frame that was refused leaves the plan as it was.
+    assert metering.plan(0) == first
+    metering.commit(0, first)
+    let second = metering.plan(0)
+    assert second.valid && second.read == first.write && second.write == first.read
+    metering.commit(0, second)
+    let third = metering.plan(0)
+    assert third.valid && third.read == second.write && third.write == first.write
+    // Another scene does not continue from this one's luminance, and reads what it then writes.
+    let cut = metering.plan(1)
+    assert !cut.valid && cut.read == third.read && cut.write == third.write
+    metering.commit(1, cut)
+    assert metering.plan(1).valid && !metering.plan(0).valid
+    metering.restart()
+    assert !metering.plan(1).valid
+}
+
+test "bloom chain: programs, targets, blending, texel sizes and the first level's exposure" {
+    assert BLOOM_LEVELS == 6 && BLOOM_DRAWS == 11
+    let cfg = config(1601, 999, .Msaa4)
+    let cmds = [GpuCmd.EndPass; 11]
+    let params = post_buffer(11)
+    let cmd_len: u64 = 0
+    let post_len: u64 = 0
+    assert emit_bloom(cfg, T_SCENE, METER, LOOK, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 11 && post_len == 11
+
+    // The first level reads the scene and the adapted luminance it is exposed by.
+    assert cmds[0] == .Post(PostDraw {
+        program: .BloomDown, dst: T_BLOOM_0, sources: post_sources(T_SCENE, T_LUM_A, T_NONE, T_NONE), params: 0,
+        flags: POST_BLEND_REPLACE,
+    })
+    assert params[0].v[0] == [1.0 / 1601.0, 1.0 / 999.0, 1.05, 0.45]
+    assert params[0].v[1] == [1.0, 0.25, 0.5, 0.0]
+    assert params[0].v[2] == [1.04, -2.0, 0.5, 1.0]
+    assert params[0].v[3] == [-1.5, 1.0, 0.0, 0.0]
+    // Each further level halves the one before and carries its texel size alone.
+    let sizes: [[f32; 2]; 6] = [[800.0, 499.0], [400.0, 249.0], [200.0, 124.0], [100.0, 62.0], [50.0, 31.0], [25.0, 15.0]]
+    for level in 1u64..6 {
+        let from = T_BLOOM_0 + level.to_u32() - 1
+        assert cmds[level] == .Post(PostDraw {
+            program: .BloomDown, dst: from + 1, sources: one(from), params: level.to_u32(), flags: POST_BLEND_REPLACE,
+        })
+        assert params[level].v[0] == [1.0 / sizes[level - 1][0], 1.0 / sizes[level - 1][1], 0.0, 0.0]
+        for lane in 1u64..16 {
+            assert params[level].v[lane] == [0.0; 4]
+        }
+    }
+    // On the way back up each level is mixed into the one above, which keeps its alpha.
+    for step in 0u64..5 {
+        let small = T_BLOOM_0 + 5 - step.to_u32()
+        let at = 6 + step
+        assert cmds[at] == .Post(PostDraw {
+            program: .BloomUp, dst: small - 1, sources: one(small), params: at.to_u32(), flags: POST_BLEND_OVER | POST_LOAD,
+        })
+        let size = sizes[5 - step]
+        assert params[at].v[0] == [1.5 / size[0], 1.5 / size[1], 0.65, 0.0]
+    }
+    assert validate_frame(cfg.targets().slots, cmds, [SceneUniforms.storybook_raw(0.0)], params)?.posts == 11
+
+    // Before any luminance has been metered the first level says so.
+    cmd_len = 0
+    post_len = 0
+    let blind = MeterFrame { read: T_LUM_B, write: T_LUM_A, valid: false }
+    assert emit_bloom(cfg, T_SCENE, blind, LOOK, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert params[0].v[2] == [1.04, -2.0, 0.5, 0.0]
+    assert post_draw(cmds[0]).sources == post_sources(T_SCENE, T_LUM_B, T_NONE, T_NONE)
+}
+
+test "the meter reads the smallest bloom level and last frame's luminance and writes this frame's" {
+    let cfg = config(640, 360, .Taa)
+    let cmds = [GpuCmd.EndPass; 1]
+    let params = post_buffer(1)
+    let cmd_len: u64 = 0
+    let post_len: u64 = 0
+    assert emit_luminance(METER, EXPOSURE, 1.0 / 60.0, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmds[0] == .Post(PostDraw {
+        program: .Luminance, dst: T_LUM_B, sources: post_sources(T_BLOOM_0 + 5, T_LUM_A, T_NONE, T_NONE), params: 0,
+        flags: POST_BLEND_REPLACE,
+    })
+    // The shares of the way it moves this frame are the ones `Exposure.adapt` moves.
+    assert params[0].v[0] == [1.0, adapt_rate(3.0, 1.0 / 60.0), adapt_rate(1.0, 1.0 / 60.0), 3.0]
+    assert close(-2.0 + (1.0 - -2.0) * params[0].v[0][1], EXPOSURE.adapt(-2.0, 1.0, 1.0 / 60.0), 0.00001)
+    assert close(1.0 + (-2.0 - 1.0) * params[0].v[0][2], EXPOSURE.adapt(1.0, -2.0, 1.0 / 60.0), 0.00001)
+    assert validate_frame(cfg.targets().slots, cmds, [SceneUniforms.storybook_raw(0.0)], params)?.posts == 1
+    assert !emit_luminance(METER, EXPOSURE, 1.0 / 60.0, mut cmds, mut params, mut cmd_len, mut post_len)
+
+    // A paused frame adapts nothing, and one with no luminance to continue from says so.
+    cmd_len = 0
+    post_len = 0
+    let blind = MeterFrame { read: T_LUM_B, write: T_LUM_A, valid: false }
+    assert emit_luminance(blind, EXPOSURE, 0.0, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert params[0].v[0] == [0.0, 0.0, 0.0, 3.0]
+    assert post_draw(cmds[0]).dst == T_LUM_A
+}
+
+test "the composite packs the look into its lanes" {
+    let cfg = config(1601, 999, .Taa)
+    let cmds = [GpuCmd.EndPass; 1]
+    let params = post_buffer(1)
+    let cmd_len: u64 = 0
+    let post_len: u64 = 0
+    assert emit_composite(cfg, T_HISTORY_A, T_OUTPUT, METER, LOOK, 0.35, false, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmds[0] == .Post(PostDraw {
+        program: .Composite, dst: T_OUTPUT, sources: post_sources(T_HISTORY_A, T_BLOOM_0, T_NONE, T_LUM_A), params: 0,
+        flags: POST_BLEND_REPLACE,
+    })
+    let v = params[0].v
+    assert v[0] == [0.45, 0.9, 0.35, 0.0]
+    // The composite always carries its scene's texel size, which sharpening steps by.
+    assert v[1] == [0.0, 0.0, 1.0 / 1601.0, 1.0 / 999.0]
+    assert v[2] == [1.04, -2.0, 0.5, 1.0]
+    assert v[3] == [-1.5, 1.0, 0.5, 1.1]
+    assert v[4] == [1.2, 0.8, 0.3, 0.6]
+    assert v[5] == [0.95, 0.97, 1.06, 0.02]
+    assert v[6] == [1.05, 0.99, 0.92, 0.98]
+    assert v[7] == [0.01, 0.02, 0.03, 0.5]
+    assert v[8] == [0.9, 1.0, 1.1, 0.004]
+    assert v[9] == [0.03, 0.002, 0.11, 2.0]
+    assert v[10] == [0.12, 0.05, 0.02, 0.5]
+    assert v[11] == [0.001, -0.002, 0.001, 1.5]
+    assert v[12] == [0.03, 0.014, 240.0, 0.6]
+    // The film's surface, with the view's shape, which keeps dust round.
+    assert v[13] == [0.07, 1.8, 7.0, 0.7]
+    assert v[14] == [0.2, 240.0, 0.1, 0.35]
+    assert v[15] == [9.0, 0.02, 0.085, 1601.0 / 999.0]
+    assert validate_frame(cfg.targets().slots, cmds, [SceneUniforms.storybook_raw(0.0)], params)?.posts == 1
+}
+
+test "FXAA reads the encoded composite, whose alpha carries luma, into the drawable" {
+    let cfg = config(1601, 999, .Fxaa)
+    let cmds = [GpuCmd.EndPass; 2]
+    let params = post_buffer(2)
+    let cmd_len: u64 = 0
+    let post_len: u64 = 0
+    assert emit_composite(cfg, T_SCENE, T_LDR, METER, LOOK, 0.0, true, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert emit_fxaa(cfg, T_OUTPUT, FXAA, FILM, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 2 && post_len == 2
+    assert cmds[0] == .Post(PostDraw {
+        program: .Composite, dst: T_LDR, sources: post_sources(T_SCENE, T_BLOOM_0, T_NONE, T_LUM_A), params: 0, flags: POST_BLEND_REPLACE,
+    })
+    assert params[0].v[1] == [1.0, 0.0, 1.0 / 1601.0, 1.0 / 999.0]
+    assert cmds[1] == .Post(PostDraw { program: .Fxaa, dst: T_OUTPUT, sources: one(T_LDR), params: 1, flags: POST_BLEND_REPLACE })
+    assert params[1].v[0] == [1.0 / 1601.0, 1.0 / 999.0, 0.0, 0.0]
+    assert params[1].v[1] == [0.75, 0.166, 0.0833, 0.0]
+    // FXAA draws the film's surface the composite left it, from the same lanes.
+    for lane in 13u64..16 {
+        assert params[1].v[lane] == params[0].v[lane]
+    }
+    assert params[1].v[13] == [0.07, 1.8, 7.0, 0.7]
+    assert validate_frame(cfg.targets().slots, cmds, [SceneUniforms.storybook_raw(0.0)], params)?.posts == 2
+    assert !emit_fxaa(cfg, T_OUTPUT, FXAA, FILM, mut cmds, mut params, mut cmd_len, mut post_len)
+}
+
+/// Writes the post chain an engine emits for `cfg` through `look` when `plan` is the
+/// frame's temporal plan and `meter` its share of the luminance ping-pong, and returns how
+/// many draws it holds.
+priv fn emit_chain(cfg: RenderConfig, plan: TemporalFrame, meter: MeterFrame, look: Look, mut cmds: [GpuCmd], mut params: [PostParams]) -> u64 {
+    let cmd_len: u64 = 0
+    let post_len: u64 = 0
+    let temporal = cfg.aa().temporal()
+    let fxaa = cfg.aa() == .Fxaa
+    let proj = projection(1.0, 90.0)
+    assert emit_depth_prep(cfg, proj, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert emit_volumetric(cfg, IDENTITY, proj, AIR, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert temporal || emit_volumetric_apply(cfg, AIR, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert !temporal || emit_taa_resolve(cfg, plan, proj, TAA, .Some(AIR), 0, false, mut cmds, mut params, mut cmd_len, mut post_len)
+    let color = if temporal { plan.target } else { T_SCENE }
+    assert emit_bloom(cfg, color, meter, look, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert emit_luminance(meter, look.exposure, 1.0 / 60.0, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert emit_dof(cfg, color, temporal, look.focus, mut cmds, mut params, mut cmd_len, mut post_len)
+    let sharpen = if temporal { TAA.sharpen } else { 0.0 }
+    assert emit_composite(cfg, color, if fxaa { T_LDR } else { T_OUTPUT }, meter, look, sharpen, fxaa, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert !fxaa || emit_fxaa(cfg, T_OUTPUT, FXAA, look.film, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == post_len
+    cmd_len
+}
+
+test "the post chain is valid for every mode and size" {
+    assert MAX_POST_DRAWS == 20
+    let view = SceneUniforms.storybook_raw(0.0).view_proj
+    for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4, AaMode.Taa, AaMode.Taau] {
+        for size in [[1u32, 1], [2, 3], [640, 360], [2360, 1640], [16384, 16384]] {
+            let cfg = config(size[0], size[1], mode)
+            let cmds = [GpuCmd.EndPass; 17]
+            let params = post_buffer(17)
+            let plan = Temporal.new().plan(cfg, 0, 0, view)
+            let posts = emit_chain(cfg, plan, Metering.new().plan(0), LOOK, mut cmds, mut params)
+            let expected: u64 = if mode == .Fxaa { 17 } else { 16 }
+            assert posts == expected
+            assert validate_frame(cfg.targets().slots, cmds[0..posts], [SceneUniforms.storybook_raw(0.0)], params)?.posts == posts
+        }
+    }
+}
+
+test "each mode's post graph: what every draw reads and writes" {
+    let view = SceneUniforms.storybook_raw(0.0).view_proj
+    for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4, AaMode.Taa, AaMode.Taau] {
+        let cfg = config(1280, 720, mode)
+        let cmds = [GpuCmd.EndPass; 17]
+        let params = post_buffer(17)
+        let plan = Temporal.new().plan(cfg, 0, 0, view)
+        let meter = Metering.new().plan(0)
+        let posts = emit_chain(cfg, plan, meter, LOOK, mut cmds, mut params)
+        let temporal = mode.temporal()
+        let color = if temporal { T_HISTORY_A } else { T_SCENE }
+        let at: u64 = 0
+
+        let prep = post_draw(cmds[at])
+        let prep_program = if mode == .Msaa4 { PostProgram.DepthPrepMs } else { PostProgram.DepthPrep }
+        assert prep.program == prep_program && prep.dst == T_SCENE_Z && prep.sources == one(T_DEPTH)
+        at += 1
+        // The air's light is marched from view depth, the one target it names, and laid
+        // over the scene before anything accumulates or blooms it.
+        let march = post_draw(cmds[at])
+        assert march.program == .Volumetric && march.dst == T_VOLUME && march.flags == POST_BLEND_REPLACE
+        assert march.sources == one(T_SCENE_Z)
+        at += 1
+        if temporal {
+            // The resolve turns the jittered scene, its depth and the air into the frame's
+            // colour, reading the history target it does not write.
+            let resolve = post_draw(cmds[at])
+            assert resolve.program == .TaaResolve && resolve.dst == T_HISTORY_A && resolve.flags == POST_BLEND_REPLACE
+            assert resolve.sources == post_sources(T_SCENE, T_SCENE_Z, T_HISTORY_B, T_VOLUME)
+        } else {
+            let apply = post_draw(cmds[at])
+            assert apply.program == .VolumetricApply && apply.dst == T_SCENE && apply.flags == POST_BLEND_OVER | POST_LOAD
+            assert apply.sources == post_sources(T_VOLUME, T_SCENE_Z, T_NONE, T_NONE)
+        }
+        at += 1
+        // Bloom reads the resolved frame, so what it adds is as steady as the frame is.
+        let bright = post_draw(cmds[at])
+        assert bright.program == .BloomDown && bright.dst == T_BLOOM_0
+        assert bright.sources == post_sources(color, meter.read, T_NONE, T_NONE)
+        at += BLOOM_DRAWS.to_u64()
+        let metered = post_draw(cmds[at])
+        assert metered.program == .Luminance && metered.dst == meter.write
+        assert metered.sources == post_sources(T_BLOOM_0 + BLOOM_LEVELS - 1, meter.read, T_NONE, T_NONE)
+        at += 1
+        let composite = post_draw(cmds[at])
+        let composite_dst = if mode == .Fxaa { T_LDR } else { T_OUTPUT }
+        assert composite.program == .Composite && composite.dst == composite_dst
+        // The composite is exposed by the luminance the first bloom level was, not by the
+        // one this frame's meter wrote.
+        assert composite.sources == post_sources(color, T_BLOOM_0, T_NONE, meter.read)
+        // Only an accumulated image is sharpened.
+        let sharpen: f32 = if temporal { 0.35 } else { 0.0 }
+        assert params[at].v[0][2] == sharpen
+        at += 1
+        if mode == .Fxaa {
+            let filter = post_draw(cmds[at])
+            assert filter.program == .Fxaa && filter.dst == T_OUTPUT && filter.sources == one(T_LDR)
+            at += 1
+        }
+        assert at == posts
+
+        // No draw reads the target it writes, the drawable is written once, last, and every
+        // source was written earlier in the frame or is left by the frame before: the
+        // history and the adapted luminance.
+        let written = [false; 22]
+        written[T_SCENE.to_u64()] = true
+        written[T_DEPTH.to_u64()] = true
+        written[T_HISTORY_B.to_u64()] = temporal
+        written[meter.read.to_u64()] = true
+        for i in 0..posts {
+            let draw = post_draw(cmds[i])
+            for slot in 0u32..4 {
+                let source = post_source(draw.sources, slot)
+                assert source == T_NONE || (source != draw.dst && written[source.to_u64()])
+            }
+            assert (draw.dst == T_OUTPUT) == (i == posts - 1)
+            written[draw.dst.to_u64()] = true
+        }
+    }
+}
+
+test "post emission stops when command or parameter storage is full" {
+    let cfg = config(640, 360, .Msaa4)
+    let cmds = [GpuCmd.EndPass; 11]
+    let params = post_buffer(11)
+    let cmd_len: u64 = 2
+    let post_len: u64 = 0
+    // The chain needs room for all eleven of its draws, and writes none of them without it.
+    assert !emit_bloom(cfg, T_SCENE, METER, LOOK, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 2 && post_len == 0 && cmds[2] == .EndPass
+    cmd_len = 0
+    post_len = 1
+    assert !emit_bloom(cfg, T_SCENE, METER, LOOK, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 0 && post_len == 1 && cmds[0] == .EndPass
+    cmd_len = 11
+    post_len = 9
+    assert !emit_luminance(METER, EXPOSURE, 0.0, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert !emit_composite(cfg, T_SCENE, T_OUTPUT, METER, LOOK, 0.0, false, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 11 && post_len == 9
+    cmd_len = 0
+    post_len = 11
+    assert !emit_composite(cfg, T_SCENE, T_OUTPUT, METER, LOOK, 0.0, false, mut cmds, mut params, mut cmd_len, mut post_len)
+    // A refused draw leaves the slot at the cursor as it was.
+    assert cmd_len == 0 && post_len == 11 && cmds[0] == .EndPass
+}
+
+/// `LOOK` with nothing that moves the picture: no weave, distortion or stray lines, and
+/// none of what only reads around a point either.
+priv fn plain_look() -> Look {
+    let look = LOOK
+    look.optics.distortion = 0.0
+    look.optics.chromatic = 0.0
+    look.tape = Tape { bleed: 0.0, interlace: 0.0, jitter: 0.0, lines: 0.0, phase: 0.0, head_height: 0.0, head_shift: 0.0, peaking: 0.0 }
+    look.film.weave = [0.0, 0.0]
+    look
+}
+
+/// `x` as one channel of a float target of `format` holds it: the nearest of the values its
+/// significant bits reach at that size.
+priv fn held(format: TargetFormat, x: f32) -> f32 {
+    let bits: f32 = if format == .R32Float { 24.0 } else { 11.0 }
+    assert format == .R32Float || format == .R16Float || format == .Rgba16Float
+    if x == 0.0 { return 0.0 }
+    let step = std.f32.exp2(std.f32.floor(std.f32.log2(x.abs())) + 1.0 - bits)
+    std.f32.floor(x / step + 0.5) * step
+}
+
+test "the luminance targets hold the small steps of an eye adapting at a high frame rate" {
+    let cfg = config(1280, 720, .Taa)
+    let format = cfg.target(T_LUM_A).format
+    assert cfg.target(T_LUM_B).format == format
+    // An eighth of a stop darker than the eye has adapted to, which it closes on at its
+    // slower speed. What each frame adds is read back from the target the frame before
+    // wrote, so a step the target cannot hold is a step never taken.
+    for hz in [30u32, 60, 120, 240] {
+        let adapted: f32 = -4.0
+        for _ in 0..hz * 20 {
+            adapted = held(format, EXPOSURE.adapt(adapted, -4.125, 1.0 / hz.to_f32()))
+        }
+        assert close(adapted, -4.125, 0.001)
+    }
+    // The half float these targets were: its values lie 1/256 of a stop apart at 4, and a
+    // frame at 120 a second moves a quarter of that.
+    assert held(.R16Float, EXPOSURE.adapt(-4.0, -4.125, 1.0 / 120.0)) == -4.0
+    assert held(.R16Float, -4.002) == -4.00390625 && held(.R32Float, -4.125) == -4.125
+}
+
+priv fn reads(a: [f32; 2], b: [f32; 2]) -> bool {
+    (a[0] - b[0]).abs() <= 0.000002 && (a[1] - b[1]).abs() <= 0.000002
+}
+
+test "the shaders' hash of three whole numbers has a twin that gives what it gives" {
+    // Worked from hash3i by hand: wrapping 32-bit sums and products, the low 24 bits.
+    assert shader_hash(0, 0, 0) == 0.0
+    assert shader_hash(1, 2, 3) == 0.6404770612716675
+    assert shader_hash(48, 12, 7) == 0.0651015043258667
+    // -3, as the shaders hash a negative number's bits.
+    assert shader_hash(0xFFFFFFFD, 12, 13) == 0.9818659424781799
+    assert hash_bits(-3.0) == 0xFFFFFFFD && hash_bits(236.0) == 236
+}
+
+test "a look says where in the frame the composite reads each point of the picture it shows" {
+    // A look with no weave, distortion or stray lines shows every point where it is.
+    let look = plain_look()
+    assert !look.moves_picture()
+    for uv in [[0.0f32, 0.0], [0.9, 0.2], [0.3, 0.985], [1.0, 1.0]] {
+        assert look.source(16.0 / 9.0, uv) == uv
+    }
+    // What does not move the picture leaves it where it is: colour that parts, lines that
+    // soften one another, trails and peaking read around the same point.
+    look.optics.chromatic = 0.004
+    look.tape.interlace = 0.3
+    look.tape.bleed = 0.003
+    look.tape.peaking = 0.5
+    look.tape.head_height = 0.03
+    look.tape.head_shift = 0.0154
+    assert !look.moves_picture() && look.source(16.0 / 9.0, [0.3, 0.985]) == [0.3, 0.985]
+
+    // A barrel reads nearer the middle everywhere but at the middle and the corners, and a
+    // pincushion reads further out.
+    let barrel = plain_look()
+    barrel.optics.distortion = 0.03
+    assert barrel.moves_picture()
+    assert reads(barrel.source(16.0 / 9.0, [0.9, 0.2]), [0.895021751, 0.203733687])
+    assert reads(barrel.source(16.0 / 9.0, [0.5, 0.5]), [0.5, 0.5]) && reads(barrel.source(16.0 / 9.0, [1.0, 1.0]), [1.0, 1.0])
+    let pincushion = plain_look()
+    pincushion.optics.distortion = -0.05
+    assert reads(pincushion.source(16.0 / 9.0, [0.9, 0.2]), [0.888545994, 0.208590504])
+
+    // The gate's weave moves the whole frame.
+    let weaving = plain_look()
+    weaving.film.weave = [0.001, -0.002]
+    assert reads(weaving.source(4.0 / 3.0, [0.3, 0.6]), [0.301, 0.598])
+
+    // A tape's lines stray sideways, each by its own hash of the film's frame and all by the
+    // slow wobble, and the band at the foot is torn further.
+    let tape = plain_look()
+    tape.tape.jitter = 0.0011
+    tape.tape.lines = 240.0
+    tape.tape.phase = 1.25
+    tape.tape.head_height = 0.03
+    tape.tape.head_shift = 0.0154
+    tape.film.seed = 17.0
+    assert reads(tape.source(16.0 / 9.0, [0.3, 0.6]), [0.300050489, 0.6])
+    assert reads(tape.source(16.0 / 9.0, [0.3, 0.985]), [0.302553779, 0.985])
+    // Another frame of film strays otherwise.
+    let later = tape
+    later.film.seed = 18.0
+    assert !reads(later.source(16.0 / 9.0, [0.3, 0.6]), tape.source(16.0 / 9.0, [0.3, 0.6]))
+
+    // All three, in the shader's order: the line that strays is the one the distortion
+    // lands on.
+    tape.film.weave = [0.001, -0.002]
+    tape.optics.distortion = 0.03
+    assert reads(tape.source(16.0 / 9.0, [0.3, 0.985]), [0.303879301, 0.973780145])
+}

@@ -1,0 +1,177 @@
+namespace gpu_host
+
+/// The render scales dynamic resolution steps through, largest first. They are few and far
+/// apart so that a host recreates the scene's targets rarely.
+pub const SCALE_LADDER: [f32; 6] = [1.0, 0.85, 0.75, TAAU_SCALE, 0.58, MIN_RENDER_SCALE]
+
+/// How dynamic resolution reads frame times, which are in milliseconds.
+@derive(Copy) pub struct ScaleTuning {
+    /// What a frame may cost: the interval between frames at the rate to hold.
+    pub budget_ms: f32
+    /// A frame is late when it follows the one before by more than this share of the
+    /// budget. Above 1 by enough that a display's own unevenness never counts.
+    pub late_after: f32
+    /// The share of recent frames that must be late before the scale is lowered: one
+    /// hitch is not a device that cannot keep up.
+    pub late_share: f32
+    /// The share of the budget the smoothed GPU time must also exceed, where the GPU is
+    /// timed, for late frames to lower the scale. Below it the frames are late for a
+    /// reason a smaller scene would not help.
+    pub lower_above: f32
+    /// The share of the budget that the frame time predicted for the next larger scale
+    /// must stay under before the scale is raised. The gap below `lower_above` is what
+    /// keeps a steady load from stepping back and forth.
+    pub raise_below: f32
+    /// How much of each new frame enters the smoothed time and the share of late frames.
+    pub smoothing: f32
+    /// How many frames in a row the larger scale must look affordable before it is taken.
+    pub raise_after: u32
+    /// How many frames a scale is kept at least: after a change, while the smoothed time
+    /// catches up with it and the host's new targets settle, and from the start, whose
+    /// first frames compile and upload more than they draw.
+    pub hold: u32
+}
+
+/// Dynamic resolution for the temporal modes: lowers the render scale down `SCALE_LADDER`
+/// while frames arrive late and raises it again once the larger scale would fit with room
+/// to spare. It never leaves the mode's `min_scale()..=max_scale()`.
+@repr(C) @derive(Copy) pub struct ScaleGovernor {
+    priv on: u32
+    priv rung: u32
+    priv smoothed_ms: f32
+    priv late: f32
+    priv calm: u32
+    priv held: u32
+}
+
+/// Dynamic resolution on, at the largest scale.
+pub fn ScaleGovernor.new() -> ScaleGovernor {
+    ScaleGovernor { on: 1, rung: 0, smoothed_ms: 0.0, late: 0.0, calm: 0, held: 0 }
+}
+
+pub fn ScaleGovernor.on(g: ScaleGovernor) -> bool { g.on != 0 }
+
+/// Returns to the largest scale and forgets the frame times before. A change of mode or of
+/// device needs this, because their frames cost something else.
+pub fn ScaleGovernor.restart(mut g: ScaleGovernor) {
+    g.rung = 0
+    g.smoothed_ms = 0.0
+    g.late = 0.0
+    g.calm = 0
+    g.held = 0
+}
+
+/// Turns dynamic resolution on or off, starting again from the largest scale either way.
+pub fn ScaleGovernor.set_on(mut g: ScaleGovernor, on: bool) {
+    g.on = if on { 1 } else { 0 }
+    g.restart()
+}
+
+/// The first rung `mode` may render at: the largest scale no greater than its `max_scale()`.
+priv fn top_rung(mode: AaMode) -> u32 {
+    let top = mode.max_scale()
+    for rung in 0..SCALE_LADDER.len() {
+        if SCALE_LADDER[rung] <= top { return rung.to_u32() }
+    }
+    (SCALE_LADDER.len() - 1).to_u32()
+}
+
+priv fn rung_of(g: ScaleGovernor, mode: AaMode) -> u32 {
+    let top = top_rung(mode)
+    if g.rung > top { g.rung } else { top }
+}
+
+/// How many times the pixels of rung `to` those of rung `from` are.
+priv fn pixels(from: u32, to: u32) -> f32 {
+    let ratio = SCALE_LADDER[to.to_u64()] / SCALE_LADDER[from.to_u64()]
+    ratio * ratio
+}
+
+/// Holds a temporal mode at one of its own rungs until the next restart. Refuses any
+/// other scale without changing the current one or its timing history.
+pub fn ScaleGovernor.pin(mut g: ScaleGovernor, mode: AaMode, scale: f32) -> bool {
+    if !mode.temporal() { return false }
+    for rung in top_rung(mode).to_u64()..SCALE_LADDER.len() {
+        if SCALE_LADDER[rung] == scale {
+            g.set_on(false)
+            g.rung = rung.to_u32()
+            return true
+        }
+    }
+    false
+}
+
+/// The scale `mode` renders at now, fixed or governed.
+pub fn ScaleGovernor.scale(g: ScaleGovernor, mode: AaMode) -> f32 {
+    if !mode.temporal() { return mode.max_scale() }
+    SCALE_LADDER[rung_of(g, mode).to_u64()]
+}
+
+/// Draws the scene at the scale `g` wants for the configuration's mode, which is always
+/// within that mode's `min_scale()..=max_scale()`.
+pub fn RenderConfig.follow(mut cfg: RenderConfig, g: ScaleGovernor) {
+    cfg.scale = g.scale(cfg.mode)
+}
+
+priv fn step(mut g: ScaleGovernor, from: u32, to: u32) {
+    // The time the new scale should cost, until its own frames say otherwise.
+    g.smoothed_ms = g.smoothed_ms * pixels(from, to)
+    g.late = 0.0
+    g.rung = to
+    g.calm = 0
+    g.held = 0
+}
+
+/// Takes one frame of `mode`: `interval_ms`, the time since the frame before it was
+/// started, and `gpu_ms`, the time the GPU spent drawing the latest frame the host has
+/// measured, or 0 when it has measured none. Both are finite and not negative.
+///
+/// Only late frames lower the scale. A GPU other processes share reports times that
+/// include their work, so a long GPU time alone, while every frame still arrives on time,
+/// costs no resolution. Late frames whose GPU time is known to be short do not either:
+/// the scale buys GPU time only. A frame's cost is its GPU time where that is known and
+/// its interval, which bounds it, otherwise, and the scale rises once the cost predicted
+/// for the larger scale leaves room. On a display that refreshes once a budget the
+/// interval never shows that room, so a device that cannot time its GPU keeps the scale
+/// it was lowered to until `restart`.
+///
+/// A frame with neither time is ignored and no frame counts for more than two budgets.
+pub fn ScaleGovernor.report(mut g: ScaleGovernor, tuning: ScaleTuning, mode: AaMode, interval_ms: f32, gpu_ms: f32) {
+    if g.on == 0 || !mode.temporal() { return }
+    let timed = gpu_ms > 0.0
+    let paced = interval_ms > 0.0
+    let cost = if timed { gpu_ms } else { interval_ms }
+    if !(cost > 0.0) { return }
+    let most = 2.0 * tuning.budget_ms
+    let sample = if cost > most { most } else { cost }
+    g.smoothed_ms = if g.smoothed_ms == 0.0 { sample } else { g.smoothed_ms + tuning.smoothing * (sample - g.smoothed_ms) }
+    if paced {
+        let was_late: f32 = if interval_ms > tuning.late_after * tuning.budget_ms { 1.0 } else { 0.0 }
+        g.late += tuning.smoothing * (was_late - g.late)
+    }
+
+    let top = top_rung(mode)
+    let rung = rung_of(g, mode)
+    if g.held < tuning.hold {
+        g.held += 1
+        // What a renderer's first frames and a new scale's first frames do says nothing
+        // of the frames to come.
+        g.late = 0.0
+        return
+    }
+    if g.late > tuning.late_share {
+        g.calm = 0
+        let gpu_bound = !timed || g.smoothed_ms > tuning.lower_above * tuning.budget_ms
+        if gpu_bound && rung.to_u64() + 1 < SCALE_LADDER.len() { step(mut g, rung, rung + 1) }
+        return
+    }
+    if rung == top { return }
+    // A frame's cost grows no faster than its pixels, so this is the most the larger scale
+    // could cost and taking it cannot push the time back over the budget.
+    if g.smoothed_ms * pixels(rung, rung - 1) < tuning.raise_below * tuning.budget_ms {
+        g.calm += 1
+    } else {
+        g.calm = 0
+    }
+    if g.calm >= tuning.raise_after { step(mut g, rung, rung - 1) }
+}

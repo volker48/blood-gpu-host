@@ -1,0 +1,285 @@
+/// The reflectance model shared by the Metal and WGSL stages in `shaders/stages/`.
+/// Blood checks the energy of the per-light and per-fragment response in `material` and
+/// `opaque` and builds the table of reflectance over a whole hemisphere of light.
+namespace gpu_host
+
+/// The least GGX `alpha` (roughness squared) a lobe is evaluated with: a mirror's highlight
+/// keeps a size a pixel can hold.
+pub const BRDF_MIN_ALPHA: f32 = 0.008
+
+/// `alpha` squared of a perceptual roughness in 0..1.
+pub fn ggx_alpha2(roughness: f32) -> f32 {
+    let alpha = std.f32.max(roughness * roughness, BRDF_MIN_ALPHA)
+    alpha * alpha
+}
+
+/// The GGX distribution of microfacet normals `n_h` (a cosine) from the surface normal.
+pub fn ggx_distribution(n_h: f32, alpha2: f32) -> f32 {
+    let d = n_h * n_h * (alpha2 - 1.0) + 1.0
+    alpha2 / (std.f32.PI * d * d)
+}
+
+/// Height-correlated Smith visibility of GGX: the shadowing-masking term over
+/// `4 * n_l * n_v`.
+pub fn smith_visibility(n_l: f32, n_v: f32, alpha2: f32) -> f32 {
+    let toward_view = n_l * std.f32.sqrt(n_v * n_v * (1.0 - alpha2) + alpha2)
+    let toward_light = n_v * std.f32.sqrt(n_l * n_l * (1.0 - alpha2) + alpha2)
+    0.5 / (toward_view + toward_light)
+}
+
+/// Schlick's weight of the reflectance at grazing incidence: 0 head on, 1 along the surface.
+pub fn schlick_weight(v_h: f32) -> f32 {
+    let f = 1.0 - v_h
+    let f2 = f * f
+    f2 * f2 * f
+}
+
+/// Reflectance at normal incidence of a dielectric with index of refraction `ior` in air.
+pub fn f0_from_ior(ior: f32) -> f32 {
+    let r = (ior - 1.0) / (ior + 1.0)
+    r * r
+}
+
+/// How much of a hemisphere of uniform light a GGX lobe returns toward the eye:
+/// `f0 * scale + bias` for a Schlick Fresnel that reaches 1 at grazing incidence.
+@derive(Copy) pub struct EnvBrdf {
+    pub scale: f32
+    pub bias: f32
+}
+
+/// The directional albedo of a lobe with reflectance 1.
+pub fn EnvBrdf.albedo(e: EnvBrdf) -> f32 { e.scale + e.bias }
+
+priv fn radical_inverse(index: u32) -> f32 {
+    let bits = index
+    let value: f32 = 0.0
+    let digit: f32 = 0.5
+    while bits != 0 {
+        if (bits & 1) != 0 { value += digit }
+        bits = bits >> 1
+        digit *= 0.5
+    }
+    value
+}
+
+/// `EnvBrdf` of `roughness` seen at cosine `n_v` from the normal, integrated over `samples`
+/// microfacet normals drawn from the GGX distribution.
+pub fn env_brdf_integrate(roughness: f32, n_v: f32, samples: u32) -> EnvBrdf {
+    let alpha2 = ggx_alpha2(roughness)
+    let view_x = std.f32.sqrt(1.0 - n_v * n_v)
+    let scale: f32 = 0.0
+    let bias: f32 = 0.0
+    for i in 0..samples {
+        let u = (i.to_f32() + 0.5) / samples.to_f32()
+        let v = radical_inverse(i)
+        let cos_phi = std.f32.cos(std.f32.TAU * u)
+        let n_h = std.f32.sqrt((1.0 - v) / (1.0 + (alpha2 - 1.0) * v))
+        let sin_h = std.f32.sqrt(1.0 - n_h * n_h)
+        let v_h = view_x * sin_h * cos_phi + n_v * n_h
+        let n_l = 2.0 * v_h * n_h - n_v
+        if n_l <= 0.0 || v_h <= 0.0 { continue }
+        // The distribution drew the sample, so what is left of the lobe is its visibility.
+        let weight = smith_visibility(n_l, n_v, alpha2) * 4.0 * n_l * v_h / n_h
+        let grazing = schlick_weight(v_h)
+        scale += weight * (1.0 - grazing)
+        bias += weight * grazing
+    }
+    EnvBrdf { scale: scale / samples.to_f32(), bias: bias / samples.to_f32() }
+}
+
+/// Roughness and view-angle nodes of `ENV_BRDF_LUT`.
+pub const ENV_BRDF_ROUGHNESS_NODES: u32 = 8
+pub const ENV_BRDF_VIEW_NODES: u32 = 16
+/// The least cosine to the normal a view node stands for: the first one, in place of 0.
+pub const ENV_BRDF_MIN_N_V: f32 = 0.001
+
+/// The roughness of node `i`: evenly spaced over 0..1.
+pub fn env_brdf_node_roughness(i: u32) -> f32 {
+    i.to_f32() / (ENV_BRDF_ROUGHNESS_NODES - 1).to_f32()
+}
+
+/// The cosine to the normal of view node `j`: the square of an even spacing over 0..1, which
+/// puts more nodes at grazing angles, where the reflectance changes fastest.
+pub fn env_brdf_node_n_v(j: u32) -> f32 {
+    let t = j.to_f32() / (ENV_BRDF_VIEW_NODES - 1).to_f32()
+    std.f32.max(t * t, ENV_BRDF_MIN_N_V)
+}
+
+/// `env_brdf_integrate` at every node, for the shaders to interpolate. Entry `i * 16 + j`
+/// holds `[scale, bias]` at roughness node `i` and view node `j`, then the same at roughness
+/// node `i + 1`, so that a lookup reads two neighbouring entries.
+pub const ENV_BRDF_LUT: [[f32; 4]; 112] = [
+    [0.1267, 0.8447, 0.2516, 0.7345],
+    [0.1088, 0.8024, 0.2374, 0.7174],
+    [0.1187, 0.8017, 0.2144, 0.6785],
+    [0.1991, 0.7768, 0.2480, 0.6631],
+    [0.3157, 0.6767, 0.3394, 0.6154],
+    [0.4486, 0.5484, 0.4602, 0.5192],
+    [0.5833, 0.4152, 0.5883, 0.4017],
+    [0.7076, 0.2916, 0.7089, 0.2857],
+    [0.8124, 0.1872, 0.8118, 0.1851],
+    [0.8924, 0.1074, 0.8911, 0.1070],
+    [0.9468, 0.0530, 0.9455, 0.0533],
+    [0.9787, 0.0212, 0.9776, 0.0215],
+    [0.9939, 0.0061, 0.9930, 0.0063],
+    [0.9990, 0.0010, 0.9983, 0.0010],
+    [0.9999, 0.0000, 0.9994, 0.0000],
+    [0.9999, 0.0000, 0.9996, 0.0000],
+    [0.2516, 0.7345, 0.5497, 0.4438],
+    [0.2374, 0.7174, 0.5450, 0.4398],
+    [0.2144, 0.6785, 0.5298, 0.4242],
+    [0.2480, 0.6631, 0.5165, 0.3996],
+    [0.3394, 0.6154, 0.5225, 0.3682],
+    [0.4602, 0.5192, 0.5604, 0.3295],
+    [0.5883, 0.4017, 0.6275, 0.2794],
+    [0.7089, 0.2857, 0.7109, 0.2184],
+    [0.8118, 0.1851, 0.7957, 0.1540],
+    [0.8911, 0.1070, 0.8687, 0.0962],
+    [0.9455, 0.0533, 0.9235, 0.0519],
+    [0.9776, 0.0215, 0.9589, 0.0230],
+    [0.9930, 0.0063, 0.9785, 0.0078],
+    [0.9983, 0.0010, 0.9874, 0.0017],
+    [0.9994, 0.0000, 0.9910, 0.0002],
+    [0.9996, 0.0000, 0.9924, 0.0000],
+    [0.5497, 0.4438, 0.7416, 0.2531],
+    [0.5450, 0.4398, 0.7392, 0.2507],
+    [0.5298, 0.4242, 0.7303, 0.2414],
+    [0.5165, 0.3996, 0.7176, 0.2264],
+    [0.5225, 0.3682, 0.7046, 0.2063],
+    [0.5604, 0.3295, 0.7008, 0.1821],
+    [0.6275, 0.2794, 0.7118, 0.1547],
+    [0.7109, 0.2184, 0.7371, 0.1251],
+    [0.7957, 0.1540, 0.7741, 0.0945],
+    [0.8687, 0.0962, 0.8166, 0.0651],
+    [0.9235, 0.0519, 0.8583, 0.0397],
+    [0.9589, 0.0230, 0.8936, 0.0206],
+    [0.9785, 0.0078, 0.9198, 0.0085],
+    [0.9874, 0.0017, 0.9375, 0.0026],
+    [0.9910, 0.0002, 0.9489, 0.0004],
+    [0.9924, 0.0000, 0.9565, 0.0000],
+    [0.7416, 0.2531, 0.8476, 0.1470],
+    [0.7392, 0.2507, 0.8444, 0.1453],
+    [0.7303, 0.2414, 0.8321, 0.1386],
+    [0.7176, 0.2264, 0.8120, 0.1282],
+    [0.7046, 0.2063, 0.7931, 0.1151],
+    [0.7008, 0.1821, 0.7783, 0.1001],
+    [0.7118, 0.1547, 0.7664, 0.0839],
+    [0.7371, 0.1251, 0.7597, 0.0674],
+    [0.7741, 0.0945, 0.7594, 0.0514],
+    [0.8166, 0.0651, 0.7658, 0.0366],
+    [0.8583, 0.0397, 0.7775, 0.0239],
+    [0.8936, 0.0206, 0.7927, 0.0138],
+    [0.9198, 0.0085, 0.8093, 0.0067],
+    [0.9375, 0.0026, 0.8257, 0.0025],
+    [0.9489, 0.0004, 0.8409, 0.0006],
+    [0.9565, 0.0000, 0.8547, 0.0000],
+    [0.8476, 0.1470, 0.9028, 0.0913],
+    [0.8444, 0.1453, 0.8973, 0.0899],
+    [0.8321, 0.1386, 0.8763, 0.0844],
+    [0.8120, 0.1282, 0.8464, 0.0766],
+    [0.7931, 0.1151, 0.8193, 0.0673],
+    [0.7783, 0.1001, 0.7912, 0.0572],
+    [0.7664, 0.0839, 0.7647, 0.0469],
+    [0.7597, 0.0674, 0.7406, 0.0370],
+    [0.7594, 0.0514, 0.7195, 0.0279],
+    [0.7658, 0.0366, 0.7021, 0.0199],
+    [0.7775, 0.0239, 0.6888, 0.0132],
+    [0.7927, 0.0138, 0.6794, 0.0080],
+    [0.8093, 0.0067, 0.6739, 0.0042],
+    [0.8257, 0.0025, 0.6721, 0.0018],
+    [0.8409, 0.0006, 0.6735, 0.0005],
+    [0.8547, 0.0000, 0.6778, 0.0000],
+    [0.9028, 0.0913, 0.9310, 0.0622],
+    [0.8973, 0.0899, 0.9223, 0.0608],
+    [0.8763, 0.0844, 0.8889, 0.0558],
+    [0.8464, 0.0766, 0.8497, 0.0493],
+    [0.8193, 0.0673, 0.8088, 0.0421],
+    [0.7912, 0.0572, 0.7665, 0.0347],
+    [0.7647, 0.0469, 0.7252, 0.0277],
+    [0.7406, 0.0370, 0.6859, 0.0213],
+    [0.7195, 0.0279, 0.6491, 0.0157],
+    [0.7021, 0.0199, 0.6151, 0.0110],
+    [0.6888, 0.0132, 0.5842, 0.0072],
+    [0.6794, 0.0080, 0.5563, 0.0044],
+    [0.6739, 0.0042, 0.5316, 0.0024],
+    [0.6721, 0.0018, 0.5099, 0.0011],
+    [0.6735, 0.0005, 0.4914, 0.0004],
+    [0.6778, 0.0000, 0.4758, 0.0000],
+    [0.9310, 0.0622, 0.9454, 0.0466],
+    [0.9223, 0.0608, 0.9327, 0.0451],
+    [0.8889, 0.0558, 0.8861, 0.0401],
+    [0.8497, 0.0493, 0.8353, 0.0342],
+    [0.8088, 0.0421, 0.7790, 0.0282],
+    [0.7665, 0.0347, 0.7218, 0.0224],
+    [0.7252, 0.0277, 0.6658, 0.0173],
+    [0.6859, 0.0213, 0.6123, 0.0128],
+    [0.6491, 0.0157, 0.5621, 0.0091],
+    [0.6151, 0.0110, 0.5153, 0.0062],
+    [0.5842, 0.0072, 0.4721, 0.0040],
+    [0.5563, 0.0044, 0.4326, 0.0024],
+    [0.5316, 0.0024, 0.3965, 0.0013],
+    [0.5099, 0.0011, 0.3636, 0.0006],
+    [0.4914, 0.0004, 0.3338, 0.0002],
+    [0.4758, 0.0000, 0.3068, 0.0000],
+]
+
+/// What the shaders read from `lut`: `EnvBrdf` at `roughness` and `n_v`, bilinear between
+/// the nodes.
+pub fn env_brdf_lookup(lut: [[f32; 4]; 112], roughness: f32, n_v: f32) -> EnvBrdf {
+    let x = std.f32.clamp(roughness, 0.0, 1.0) * (ENV_BRDF_ROUGHNESS_NODES - 1).to_f32()
+    let i = std.num.min(x.to_u64(), (ENV_BRDF_ROUGHNESS_NODES - 2).to_u64())
+    let y = std.f32.sqrt(std.f32.clamp(n_v, 0.0, 1.0)) * (ENV_BRDF_VIEW_NODES - 1).to_f32()
+    let j = std.num.min(y.to_u64(), (ENV_BRDF_VIEW_NODES - 2).to_u64())
+    let fx = x - i.to_f32()
+    let fy = y - j.to_f32()
+    let lo = lut[i * ENV_BRDF_VIEW_NODES.to_u64() + j]
+    let hi = lut[i * ENV_BRDF_VIEW_NODES.to_u64() + j + 1]
+    let lo_scale = std.f32.lerp(lo[0], lo[2], fx)
+    let lo_bias = std.f32.lerp(lo[1], lo[3], fx)
+    let hi_scale = std.f32.lerp(hi[0], hi[2], fx)
+    let hi_bias = std.f32.lerp(hi[1], hi[3], fx)
+    EnvBrdf { scale: std.f32.lerp(lo_scale, hi_scale, fy), bias: std.f32.lerp(lo_bias, hi_bias, fy) }
+}
+
+/// What one bounce of a lobe with reflectance `f0` is multiplied by to give back the light
+/// that bounces between its microfacets before it leaves: `1 + f0 * (1 / albedo - 1)`, with
+/// `albedo` the lobe's directional albedo at reflectance 1.
+pub fn multiscatter_gain(f0: f32, albedo: f32) -> f32 {
+    1.0 + f0 * (1.0 / albedo - 1.0)
+}
+
+/// The share of a hemisphere of uniform light that the specular lobe of a surface with
+/// reflectance `f0` returns, with the light bouncing between its microfacets: what the
+/// shaders take from the diffuse layer beneath.
+pub fn specular_albedo(e: EnvBrdf, f0: f32) -> f32 {
+    (f0 * e.scale + e.bias) * multiscatter_gain(f0, e.albedo())
+}
+
+/// The inverted-Gaussian "Charlie" distribution of a fabric's fibres.
+pub fn charlie_distribution(n_h: f32, alpha: f32) -> f32 {
+    let inv = 1.0 / alpha
+    let sin2 = std.f32.max(1.0 - n_h * n_h, 0.0)
+    (2.0 + inv) * std.f32.pow(sin2, inv * 0.5) / std.f32.TAU
+}
+
+/// Neubelt and Pettineo's visibility for fabric sheen.
+pub fn sheen_visibility(n_l: f32, n_v: f32) -> f32 {
+    1.0 / (4.0 * (n_l + n_v - n_l * n_v))
+}
+
+/// An upper bound of the directional albedo of a sheen lobe of full strength at cosine `n_v`
+/// to the normal, for any `alpha` from `SHEEN_MIN_ALPHA` up: the share of the light the
+/// shaders take from the layers beneath it.
+pub fn sheen_albedo_bound(n_v: f32) -> f32 {
+    std.f32.lerp(SHEEN_ALBEDO_GRAZING, SHEEN_ALBEDO_FACING, std.f32.clamp(n_v, 0.0, 1.0))
+}
+
+pub const SHEEN_MIN_ALPHA: f32 = 0.25
+pub const SHEEN_ALBEDO_GRAZING: f32 = 0.9
+pub const SHEEN_ALBEDO_FACING: f32 = 0.15
+
+/// Diffuse light wrapped `wrap` of the way round a soft body such as wax, normalised so that
+/// the body returns no more light than a hard one: what `max(n_l, 0)` becomes.
+pub fn wrapped_diffuse(n_l: f32, wrap: f32) -> f32 {
+    std.f32.max(n_l + wrap, 0.0) / ((1.0 + wrap) * (1.0 + wrap))
+}

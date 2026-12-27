@@ -1,0 +1,311 @@
+namespace gpu_host
+
+@derive(Copy, Eq) pub enum GpuError {
+    InvalidMesh(u32)
+    UnknownMesh(u32)
+    InvalidPass
+    MissingUniforms
+    InvalidUniforms
+    IndexRange
+    InstanceRange
+    WrongLayer
+    DeviceFailure
+    /// The id names no slot, or one the configuration does not use.
+    UnknownTarget(u32)
+    /// A target's format, sample count or size does not fit the role the command gives it.
+    TargetMismatch(u32)
+    /// A pass or post draw sets flag bits that do not go together.
+    InvalidFlags
+    PostInPass
+    /// A post draw writes a target it samples: one of its sources, or the mirror image,
+    /// which every post draw is bound along with the scene uniforms.
+    PostFeedback(u32)
+    PostParamsRange
+    /// An instance's flags name a material set the table has no rows for.
+    UnknownMaterialSet(u32)
+    /// The features hold a bit that is neither a lighting feature nor coverage.
+    UnknownShading(u32)
+}
+
+@derive(Copy, Eq) pub struct FrameStats {
+    pub passes: u64
+    pub draws: u64
+    pub instances: u64
+    pub posts: u64
+}
+
+/// Hosts consume borrowed data before returning. Mesh IDs and targets persist across frames.
+/// Each pass starts without bindings and needs SetUniforms before its first draw.
+pub service GpuHost {
+    fn configure(mut state: GpuState, config: RenderConfig);
+    fn upload(mut state: GpuState, mesh: MeshDesc, vertices: [Vertex], indices: [u32]) fails { GpuError };
+    fn submit(mut state: GpuState, frame: CommandBuffer, instances: [InstanceData]) -> FrameStats fails { GpuError };
+}
+
+@derive(Copy, Eq) pub struct RecordedDraw {
+    pub pass: PassKind
+    pub uniform_index: u32
+    /// The `SHADE_*` features its fragments are shaded with.
+    pub shading: u32
+    pub draw: Draw
+}
+
+/// Caller-owned host state. Recording retains the draws and post draws of the last
+/// successful submission.
+pub struct GpuState {
+    priv meshes: Map<u32, MeshDesc>
+    priv targets: TargetTable
+    priv recorded: Vec<RecordedDraw>
+    priv pending: Vec<RecordedDraw>
+    priv recorded_posts: Vec<PostDraw>
+    priv pending_posts: Vec<PostDraw>
+}
+
+/// A new state has no targets until `GpuHost.configure`.
+pub fn GpuState.new() -> GpuState {
+    GpuState {
+        meshes: Map.new(), targets: NO_TARGETS,
+        recorded: [], pending: [], recorded_posts: [], pending_posts: [],
+    }
+}
+
+pub fn GpuState.draws(h: GpuState) -> [RecordedDraw] { h.recorded.view_of() }
+pub fn GpuState.posts(h: GpuState) -> [PostDraw] { h.recorded_posts.view_of() }
+
+/// Whether the pass's fragments are shaded as surfaces, with the features `GpuCmd.SetShading`
+/// names. A shadow pass has no fragments to shade and a flame is no surface.
+pub fn PassKind.shades(kind: PassKind) -> bool {
+    match kind {
+        .Opaque | .Clear | .Mote | .ReflectOpaque => true,
+        .Shadow | .Flame | .ReflectFlame => false,
+    }
+}
+
+priv fn PassKind.accepts(kind: PassKind, layer_id: Layer) -> bool {
+    match kind {
+        .Shadow | .Opaque | .ReflectOpaque => layer_id == .Opaque,
+        .Clear => layer_id == .Clear,
+        .Mote => layer_id == .Mote,
+        .Flame | .ReflectFlame => layer_id == .Flame,
+    }
+}
+
+priv fn used_target(targets: [TargetDesc], id: u32) -> TargetDesc fails { GpuError } {
+    if id.to_u64() >= targets.len() || targets[id.to_u64()].width == 0 { fail .UnknownTarget(id) }
+    targets[id.to_u64()]
+}
+
+priv fn check_pass(targets: [TargetDesc], begin: PassBegin) fails { GpuError } {
+    if begin.flags > PASS_FLAGS { fail .InvalidFlags }
+    let depth = used_target(targets, begin.depth)?
+    if depth.format != .Depth32Float { fail .TargetMismatch(begin.depth) }
+    if begin.kind == .Shadow {
+        if begin.color != T_NONE { fail .TargetMismatch(begin.color) }
+        if begin.resolve != T_NONE { fail .TargetMismatch(begin.resolve) }
+        if depth.samples != 1 { fail .TargetMismatch(begin.depth) }
+        return
+    }
+    // Scene fragments are bound the shadow map and the mirror image. A host takes each away
+    // from the pass it is the depth or the colour target of, and from no other.
+    if begin.depth == T_SHADOW { fail .TargetMismatch(begin.depth) }
+    if begin.resolve == T_REFLECT { fail .TargetMismatch(begin.resolve) }
+    // Every colour pipeline writes linear HDR.
+    let color = used_target(targets, begin.color)?
+    if color.format != .Rgba16Float { fail .TargetMismatch(begin.color) }
+    if depth.samples != color.samples || depth.width != color.width || depth.height != color.height {
+        fail .TargetMismatch(begin.depth)
+    }
+    if begin.resolve == T_NONE { return }
+    let resolve = used_target(targets, begin.resolve)?
+    if color.samples <= 1 || resolve.samples != 1 || resolve.format != color.format ||
+        resolve.width != color.width || resolve.height != color.height {
+        fail .TargetMismatch(begin.resolve)
+    }
+}
+
+// Whether `program` reads source `slot` with the sampler that takes the nearest texel and
+// with no other: the adapted luminance, which the meter continues and the first bloom
+// level and the composite are exposed by.
+priv fn reads_unfiltered(program: PostProgram, slot: u32) -> bool {
+    match program {
+        .Luminance | .BloomDown => slot == 1,
+        .Composite => slot == 3,
+        _ => false,
+    }
+}
+
+priv fn check_post(targets: [TargetDesc], draw: PostDraw, post_count: u64) fails { GpuError } {
+    let blend = draw.flags & POST_BLEND_MASK
+    if draw.flags > POST_FLAGS || blend == POST_BLEND_MASK { fail .InvalidFlags }
+    // Blending reads the destination, so its contents must be kept.
+    if blend != POST_BLEND_REPLACE && (draw.flags & POST_LOAD) == 0 { fail .InvalidFlags }
+    let dst = used_target(targets, draw.dst)?
+    if dst.format == .Depth32Float || dst.samples != 1 { fail .TargetMismatch(draw.dst) }
+    if dst.format == .R32Float && blend != POST_BLEND_REPLACE { fail .TargetMismatch(draw.dst) }
+    if draw.dst == T_REFLECT { fail .PostFeedback(draw.dst) }
+    let reads_depth = draw.program == .DepthPrep || draw.program == .DepthPrepMs
+    for slot in 0u32..4 {
+        let id = post_source(draw.sources, slot)
+        // A host stands a colour texture in for an empty slot, which only a colour slot takes.
+        if id == T_NONE && reads_depth && slot == 0 { fail .UnknownTarget(id) }
+        if id == T_NONE { continue }
+        let source = used_target(targets, id)?
+        if id == draw.dst { fail .PostFeedback(id) }
+        // Each program's source slots are typed: the depth prep programs read a depth
+        // target at slot 0, multisampled for `DepthPrepMs` alone, and every other slot
+        // takes one-sample colour. The drawable cannot be sampled, and a full-precision
+        // target only where the program takes the nearest texel.
+        let depth = source.format == .Depth32Float
+        let fits = if reads_depth && slot == 0 {
+            depth && (source.samples > 1) == (draw.program == .DepthPrepMs)
+        } else if source.format == .R32Float {
+            reads_unfiltered(draw.program, slot)
+        } else {
+            !depth && source.format != .Output && source.samples == 1
+        }
+        if !fits { fail .TargetMismatch(id) }
+    }
+    if draw.params.to_u64() >= post_count { fail .PostParamsRange }
+}
+
+priv fn check_uniforms(scene: SceneUniforms) fails { GpuError } {
+    if scene.candle_count > 6 || scene.has_shadow > 1 { fail .InvalidUniforms }
+    // The shaders divide by gi_open's L0 + L1 . R along a unit R, which comes down to
+    // L0 less the length of L1.
+    let open = scene.gi_open
+    if !(open[0] > 0.0 && open[0] * open[0] > open[1] * open[1] + open[2] * open[2] + open[3] * open[3]) {
+        fail .InvalidUniforms
+    }
+    // The shaders walk a slab's range of occluders without comparing it with the count.
+    let held = scene.contact_meta[0]
+    if held.to_u64() > MAX_CONTACT_OCCLUDERS { fail .InvalidUniforms }
+    for slab in 0..CONTACT_BINS {
+        let range = scene.contact_bins[slab / 4][slab % 4]
+        let end = range >> 8
+        if (range & 0xFF) > end || end > held { fail .InvalidUniforms }
+    }
+}
+
+/// Checks one frame's command stream against a target table (`targets[id]`): pass and post
+/// sequencing, that every target a command names is in use with a format, sample count and
+/// size that fit, that none is drawn into while its own draws read it, uniform and post
+/// parameter indices, the counts and ranges a uniform block's shaders index by and the open
+/// probe they divide by, that a
+/// frame with post draws has a uniform block for them, and flag combinations. Mesh and
+/// instance ranges need uploaded meshes, so `GpuHost.submit` checks those and the
+/// instances' material sets. `instances` in the result stays zero.
+pub fn validate_frame(
+    targets: [TargetDesc]
+    commands: [GpuCmd]
+    uniforms: [SceneUniforms]
+    post_params: [PostParams]
+) -> FrameStats fails { GpuError } {
+    let active = false
+    let bound = false
+    let shades = false
+    let stats = FrameStats { passes: 0, draws: 0, instances: 0, posts: 0 }
+    for cmd in commands {
+        match cmd {
+            .BeginPass(begin) => {
+                if active { fail .InvalidPass }
+                check_pass(targets, begin)?
+                active = true
+                bound = false
+                shades = begin.kind.shades()
+                stats.passes += 1
+            },
+            .SetShading(features) => {
+                if !active || !shades { fail .InvalidPass }
+                if (features & ~SHADE_ALL) != 0 { fail .UnknownShading(features) }
+            },
+            .SetUniforms(index) => {
+                if !active { fail .InvalidPass }
+                if index.to_u64() >= uniforms.len() { fail .InvalidUniforms }
+                check_uniforms(uniforms[index.to_u64()])?
+                bound = true
+            },
+            .DrawIndexedInstanced(_) => {
+                if !active { fail .InvalidPass }
+                if !bound { fail .MissingUniforms }
+                stats.draws += 1
+            },
+            .EndPass => {
+                if !active { fail .InvalidPass }
+                active = false
+            },
+            .Post(draw) => {
+                if active { fail .PostInPass }
+                check_post(targets, draw, post_params.len())?
+                // Every post draw is bound the frame's last uniform block.
+                if uniforms.is_empty() { fail .MissingUniforms }
+                stats.posts += 1
+            },
+        }
+    }
+    if active { fail .InvalidPass }
+    stats
+}
+
+priv fn GpuState.validate_draw(h: GpuState, kind: PassKind, d: Draw, instances: [InstanceData]) fails { GpuError } {
+    let .Some(mesh) = h.meshes.lookup(d.mesh) else { fail .UnknownMesh(d.mesh) }
+    if d.index_count == 0 || d.index_count % 3 != 0 ||
+        d.first_index.to_u64() + d.index_count.to_u64() > mesh.index_count.to_u64() {
+        fail .IndexRange
+    }
+    let start = d.first_instance.to_u64()
+    let end = start + d.instance_count.to_u64()
+    if d.instance_count == 0 || end > instances.len() { fail .InstanceRange }
+    for i in start..end {
+        if !kind.accepts(instances[i].layer) { fail .WrongLayer }
+        let set = (instances[i].flags >> MATERIAL_SET_SHIFT) & ((1 << MATERIAL_SET_BITS) - 1)
+        if set >= MATERIAL_SETS { fail .UnknownMaterialSet(set) }
+    }
+}
+
+/// Explicit state keeps the recording layer usable in single-threaded Wasm.
+pub layer RecordingGpuHost: GpuHost {
+    fn configure(mut state: GpuState, config: RenderConfig) {
+        state.targets = config.targets()
+    }
+
+    fn upload(mut state: GpuState, mesh: MeshDesc, vertices: [Vertex], indices: [u32]) fails { GpuError } {
+        if vertices.len() != mesh.vertex_count.to_u64() || indices.len() != mesh.index_count.to_u64() ||
+            indices.is_empty() || indices.len() % 3 != 0 {
+            fail .InvalidMesh(mesh.id)
+        }
+        for index in indices {
+            if index >= mesh.vertex_count { fail .InvalidMesh(mesh.id) }
+        }
+        state.meshes.insert(mesh.id, mesh)
+    }
+
+    fn submit(mut state: GpuState, frame: CommandBuffer, instances: [InstanceData]) -> FrameStats fails { GpuError } {
+        let stats = validate_frame(state.targets.slots, frame.commands(), frame.uniforms(), frame.post_params())?
+        state.pending.clear()
+        state.pending_posts.clear()
+        // Sequencing is already checked, so every draw here sits in a pass with uniforms bound.
+        let kind = PassKind.Shadow
+        let bound: u32 = 0
+        let shading = SHADE_DEFAULT
+        for cmd in frame.commands() {
+            match cmd {
+                .BeginPass(begin) => {
+                    kind = begin.kind
+                    shading = SHADE_DEFAULT
+                },
+                .SetUniforms(index) => { bound = index },
+                .SetShading(features) => { shading = features },
+                .DrawIndexedInstanced(draw) => {
+                    state.validate_draw(kind, draw, instances)?
+                    state.pending.push(RecordedDraw { pass: kind, uniform_index: bound, shading, draw })
+                    stats.instances += draw.instance_count.to_u64()
+                },
+                .EndPass => {},
+                .Post(draw) => { state.pending_posts.push(draw) },
+            }
+        }
+        std.mem.swap(mut state.pending, mut state.recorded)
+        std.mem.swap(mut state.pending_posts, mut state.recorded_posts)
+        stats
+    }
+}

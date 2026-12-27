@@ -1,0 +1,207 @@
+namespace gpu_host
+
+// A lens facing the camera, focused 30 away with a band of 2 either side.
+priv const FACING: Focus = Focus {
+    plane: [0.0, 0.0, 1.0, -30.0], band: 2.0, aperture: 40.0, max_coc: 6.0, near: 1.0, taps: 24, smooth: false, blend: 1.0,
+}
+
+/// The view matrix of a camera at `eye` turned `yaw` radians about the world's up axis.
+priv fn yawed(eye: [f32; 3], yaw: f32) -> [f32; 16] {
+    let right: [f32; 3] = [std.f32.cos(yaw), 0.0, -std.f32.sin(yaw)]
+    let back: [f32; 3] = [std.f32.sin(yaw), 0.0, std.f32.cos(yaw)]
+    let m = [0.0f32; 16]
+    m[0] = right[0]
+    m[8] = right[2]
+    m[5] = 1.0
+    m[2] = back[0]
+    m[10] = back[2]
+    m[12] = -(right[0] * eye[0] + right[2] * eye[2])
+    m[13] = -eye[1]
+    m[14] = -(back[0] * eye[0] + back[2] * eye[2])
+    m[15] = 1.0
+    m
+}
+
+/// A projection with a narrower field than `projection`'s and its centre moved off the
+/// middle of the view, as a lens shift moves it.
+priv fn shifted_projection() -> [f32; 16] {
+    let m = projection(1.0, 90.0)
+    m[0] = 2.3
+    m[5] = 3.7
+    m[8] = 0.05
+    m[9] = -0.12
+    m
+}
+
+test "nothing blurs inside the band, and past it the circle grows with distance up to its limit" {
+    for depth in [28.0f32, 29.0, 30.0, 31.0, 32.0] {
+        assert FACING.coc(depth, 0.5, 0.5) == 0.0
+    }
+    // Beyond the band the radius is the aperture times the share of the depth past it.
+    assert close(FACING.coc(36.0, 0.5, 0.5), 40.0 * 4.0 / 36.0, 0.0001)
+    assert close(FACING.coc(33.0, 0.2, 0.9), 40.0 * 1.0 / 33.0, 0.0001)
+    // Nearer than the plane it is negative, and grows faster for being close.
+    assert close(FACING.coc(25.0, 0.5, 0.5), -40.0 * 3.0 / 25.0, 0.0001)
+    assert FACING.coc(27.0, 0.5, 0.5) < 0.0 && FACING.coc(27.0, 0.5, 0.5) > FACING.coc(25.0, 0.5, 0.5)
+    // It never passes the largest radius, either side.
+    assert FACING.coc(89.0, 0.5, 0.5) == 6.0 && FACING.coc(10.0, 0.5, 0.5) == -6.0 && FACING.coc(0.0, 0.5, 0.5) == -6.0
+    let last: f32 = 0.0
+    for step in 0u32..60 {
+        let radius = FACING.coc(32.0 + step.to_f32(), 0.5, 0.5)
+        assert radius >= last
+        last = radius
+    }
+    // A wider aperture blurs in proportion, a closed one not at all.
+    let wide = FACING
+    wide.aperture = 80.0
+    wide.max_coc = 100.0
+    assert close(wide.coc(36.0, 0.5, 0.5), 2.0 * FACING.coc(36.0, 0.5, 0.5), 0.0001)
+    let back_only = FACING
+    // A foreground subject keeps its share of the sharp image even at the near clip.
+    back_only.near = 0.25
+    assert back_only.coc(10.0, 0.5, 0.5) == -1.5
+    assert back_only.coc(89.0, 0.5, 0.5) == 6.0
+    back_only.near = 0.0
+    assert back_only.coc(25.0, 0.5, 0.5) == 0.0 && back_only.coc(36.0, 0.5, 0.5) == FACING.coc(36.0, 0.5, 0.5)
+    assert FOCUS_CLOSED.coc(5.0, 0.5, 0.5) == 0.0 && FOCUS_CLOSED.coc(80.0, 0.5, 0.5) == 0.0
+    assert FACING.open() && !FOCUS_CLOSED.open()
+    let no_taps = FACING
+    no_taps.taps = 0
+    assert !no_taps.open()
+}
+
+test "the plane in focus is a plane of the world, wherever the camera stands and however it turns" {
+    let proj = shifted_projection()
+    for yaw in [0.0f32, 0.3, -0.45] {
+        let eye: [f32; 3] = [4.0 * yaw, 5.0, 28.0]
+        let view = yawed(eye, yaw)
+        let focus = FACING
+        focus.plane = focal_plane(view, proj, eye[2], -0.5)
+        for point in [[0.0f32, 5.0, -0.5], [-6.0, 1.0, -0.5], [7.0, 11.0, -0.5], [3.0, 2.0, -2.5], [-4.0, 8.0, 1.5], [0.0, 0.5, 6.0]] {
+            let seen = transform(view, [point[0], point[1], point[2], 1.0])
+            let clip = transform(proj, seen)
+            let u = (clip[0] / clip[3] + 1.0) * 0.5
+            let v = (1.0 - clip[1] / clip[3]) * 0.5
+            // How far beyond the plane the point lies is its world distance behind it.
+            assert close(focus.beyond(-seen[2], u, v), -0.5 - point[2], 0.001)
+        }
+    }
+    // A camera facing the plane squarely sees it at one depth.
+    let plane = focal_plane(yawed([0.0, 5.0, 30.0], 0.0), projection(1.0, 90.0), 30.0, 0.0)
+    assert plane == [0.0, 0.0, 1.0, -30.0]
+}
+
+test "depth of field halves the frame with its circles, gathers them, and smooths a wide disc" {
+    let cfg = config(1601, 999, .None)
+    let cmds = [GpuCmd.EndPass; 3]
+    let params = post_buffer(3)
+    let cmd_len: u64 = 0
+    let post_len: u64 = 0
+    assert emit_dof(cfg, T_SCENE, false, FACING, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 2 && post_len == 2
+    // Without depth in the frame's alpha the first stage reads view depth beside it.
+    assert cmds[0] == .Post(PostDraw {
+        program: .DofBlur, dst: T_DOF_A, sources: post_sources(T_SCENE, T_SCENE_Z, T_NONE, T_NONE), params: 0, flags: POST_BLEND_REPLACE,
+    })
+    assert params[0].v[0] == [DOF_STAGE_PREP, 0.0, 1.0 / 1601.0, 1.0 / 999.0]
+    assert params[0].v[1] == [2.0, 40.0, 6.0, 1.0]
+    assert params[0].v[2] == [0.0, 0.0, 1.0, -30.0]
+    assert cmds[1] == .Post(PostDraw { program: .DofBlur, dst: T_DOF_B, sources: one(T_DOF_A), params: 1, flags: POST_BLEND_REPLACE })
+    assert params[1].v[0] == [DOF_STAGE_GATHER, 24.0, 1.0 / 800.0, 1.0 / 499.0]
+    assert params[1].v[1] == [0.0, 0.0, 0.0, 6.0]
+    assert FACING.result() == T_DOF_B
+    assert validate_frame(cfg.targets().slots, cmds[0..2], [SceneUniforms.storybook_raw(0.0)], params)?.posts == 2
+
+    // A temporal mode's history carries its own depth, and a wide disc is smoothed back
+    // into the first target, which is then where the picture is.
+    let wide = FACING
+    wide.smooth = true
+    let taa = config(1601, 999, .Taa)
+    cmd_len = 0
+    post_len = 0
+    assert emit_dof(taa, T_HISTORY_B, true, wide, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 3 && post_len == 3
+    assert cmds[0] == .Post(PostDraw { program: .DofBlur, dst: T_DOF_A, sources: post_sources(T_HISTORY_B, T_SCENE, T_NONE, T_NONE), params: 0, flags: POST_BLEND_REPLACE })
+    assert params[0].v[0] == [DOF_STAGE_PREP, 1.0, 1.0 / 1601.0, 1.0 / 999.0]
+    assert cmds[2] == .Post(PostDraw { program: .DofBlur, dst: T_DOF_A, sources: one(T_DOF_B), params: 2, flags: POST_BLEND_REPLACE })
+    assert params[2].v[0] == [DOF_STAGE_SMOOTH, 0.0, 1.0 / 800.0, 1.0 / 499.0]
+    assert wide.result() == T_DOF_A
+    assert validate_frame(taa.targets().slots, cmds, [SceneUniforms.storybook_raw(0.0)], params)?.posts == 3
+    // It needs room for every draw it makes, and makes none of them without it.
+    for at in 0u64..3 { cmds[at] = .EndPass }
+    cmd_len = 1
+    post_len = 1
+    assert !emit_dof(taa, T_HISTORY_B, true, wide, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 1 && post_len == 1 && cmds[1] == .EndPass && cmds[2] == .EndPass
+    // A lens that does not smooth makes one draw fewer, which fits.
+    assert emit_dof(taa, T_HISTORY_B, true, FACING, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 3 && post_len == 3
+}
+
+test "a closed aperture draws nothing and leaves the composite the scene alone" {
+    let cfg = config(1280, 720, .Taa)
+    let cmds = [GpuCmd.EndPass; 4]
+    let params = post_buffer(4)
+    let cmd_len: u64 = 0
+    let post_len: u64 = 0
+    assert emit_dof(cfg, T_HISTORY_A, true, FOCUS_CLOSED, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert cmd_len == 0 && post_len == 0
+    assert emit_composite(cfg, T_HISTORY_A, T_OUTPUT, METER, LOOK, 0.35, false, mut cmds, mut params, mut cmd_len, mut post_len)
+    assert post_source(post_draw(cmds[0]).sources, 2) == T_NONE
+    assert params[0].v[0][3] == 0.0
+
+    // Open, the composite reads the picture where depth of field left it and is told the
+    // radius at which that picture takes over.
+    let look = LOOK
+    look.focus = FACING
+    look.focus.blend = 1.5
+    for smooth in [false, true] {
+        look.focus.smooth = smooth
+        cmd_len = 0
+        post_len = 0
+        assert emit_dof(cfg, T_HISTORY_A, true, look.focus, mut cmds, mut params, mut cmd_len, mut post_len)
+        let at = cmd_len
+        assert at == if smooth { 3u64 } else { 2u64 }
+        assert emit_composite(cfg, T_HISTORY_A, T_OUTPUT, METER, look, 0.35, false, mut cmds, mut params, mut cmd_len, mut post_len)
+        let composite = post_draw(cmds[at])
+        assert composite.sources == post_sources(T_HISTORY_A, T_BLOOM_0, if smooth { T_DOF_A } else { T_DOF_B }, T_LUM_A)
+        assert params[at].v[0] == [0.45, 0.9, 0.35, 1.5]
+        assert validate_frame(cfg.targets().slots, cmds[0..cmd_len], [SceneUniforms.storybook_raw(0.0)], params)?.posts == cmd_len
+    }
+}
+
+test "with depth of field the post chain is valid in every mode and no draw reads what it writes" {
+    let view = SceneUniforms.storybook_raw(0.0).view_proj
+    let look = LOOK
+    look.focus = FACING
+    for smooth in [false, true] {
+        look.focus.smooth = smooth
+        for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4, AaMode.Taa, AaMode.Taau] {
+            for size in [[1u32, 1], [2, 3], [1280, 720], [16384, 16384]] {
+                let cfg = config(size[0], size[1], mode)
+                let cmds = [GpuCmd.EndPass; 20]
+                let params = post_buffer(20)
+                let plan = Temporal.new().plan(cfg, 0, 0, view)
+                let posts = emit_chain(cfg, plan, Metering.new().plan(0), look, mut cmds, mut params)
+                let base: u64 = if mode == .Fxaa { 17 } else { 16 }
+                assert posts == base + if smooth { 3u64 } else { 2u64 }
+                assert posts <= MAX_POST_DRAWS.to_u64()
+                assert validate_frame(cfg.targets().slots, cmds[0..posts], [SceneUniforms.storybook_raw(0.0)], params)?.posts == posts
+                // Depth of field sits between the meter and the composite, and reads the
+                // frame bloom read: the history in a temporal mode, with its depth.
+                let color = if mode.temporal() { plan.target } else { T_SCENE }
+                let first = posts - if smooth { 4u64 } else { 3u64 } - if mode == .Fxaa { 1u64 } else { 0u64 }
+                let prep = post_draw(cmds[first])
+                assert post_draw(cmds[first - 1]).program == .Luminance
+                assert prep.program == .DofBlur && prep.dst == T_DOF_A && post_source(prep.sources, 0) == color
+                assert post_source(prep.sources, 1) == if mode.temporal() { T_SCENE } else { T_SCENE_Z }
+                for i in 0..posts {
+                    let draw = post_draw(cmds[i])
+                    for slot in 0u32..4 {
+                        assert post_source(draw.sources, slot) != draw.dst
+                    }
+                }
+            }
+        }
+    }
+}

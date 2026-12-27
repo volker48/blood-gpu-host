@@ -1,0 +1,178 @@
+/// Light scattered by the air of a room: a march through fog toward each pixel's surface at
+/// half the scene's size, then a depth-aware upsample onto the scene.
+namespace gpu_host
+
+/// A shaft of light through an arched opening in a wall whose room lies on its +z side. The
+/// opening is upright in the plane `z = sill[2]`: straight sides `half_width` either way of
+/// `sill[0]` from `sill[1]` up to `spring` above it, closed by a semicircle of that radius.
+@derive(Copy) pub struct VolumeBeam {
+    /// Radiance of the shaft where it enters the room. All zero for no shaft. Its dust
+    /// scatters `Volumetrics.scatter` of it per unit of distance at every height.
+    pub color: [f32; 3]
+    /// Unit direction from the room toward the light. Its z is negative: the light stands
+    /// behind the wall.
+    pub to_light: [f32; 3]
+    /// The middle of the opening's sill.
+    pub sill: [f32; 3]
+    pub half_width: f32
+    pub spring: f32
+    /// Half the width of the shaft's soft edge at the opening, and how much that grows with
+    /// each unit the light travels.
+    pub soft: f32
+    pub spread: f32
+    /// The distance from the opening over which the shaft fades to 1/e.
+    pub falloff: f32
+    /// Half the thickness of the glazing bars that shade the shaft, 0 for none: one upright
+    /// through the middle and two across, `bar_spacing` and twice that above the sill. The
+    /// shaft takes their shade where each ray crosses the sheet down its middle that the
+    /// opening's diagonal sweeps, so that it parts into beams, and the floor where the light
+    /// lands on it.
+    pub bar: f32
+    pub bar_spacing: f32
+    /// Corners of a box of furniture that shades the shaft: air whose way to the opening
+    /// passes through it is dark.
+    pub blocker: [[f32; 3]; 2]
+    /// What the shaft adds to the light of the floor it lands on, as a share of what the
+    /// floor shows without it: the opening's shape, bars and all, lying on the floor under
+    /// `Volumetrics.bounds`. 0 leaves the floor as it is.
+    pub pool: f32
+    /// The share of the shaft's radiance that floor sends back to the eye whatever its
+    /// colour, as a polished floor does: it gives the pool the colour of the light.
+    pub pool_sheen: f32
+    /// Samples along the stretch of each ray that crosses the shaft, 1 or more.
+    pub steps: u32
+    /// Distance along the beam over which the dust reaches full density past
+    /// the window frame. Must be positive for a lit beam.
+    pub opening_depth: f32
+}
+
+pub const NO_VOLUME_BEAM: VolumeBeam = VolumeBeam {
+    color: [0.0; 3], to_light: [0.0, 0.0, -1.0], sill: [0.0; 3], half_width: 1.0, spring: 0.0, soft: 1.0,
+    spread: 0.0, falloff: 1.0, bar: 0.0, bar_spacing: 1.0, blocker: [[0.0; 3]; 2], pool: 0.0, pool_sheen: 0.0, steps: 1,
+    opening_depth: 1.0,
+}
+
+/// The air of a room and how its lights show in it. Lights themselves come from the frame's
+/// `SceneUniforms`: the key and the moon with the shadow map, and the candles. Fog, haze and
+/// glows follow each ray in closed form. Only shadows and the shaft are sampled along it.
+@derive(Copy) pub struct Volumetrics {
+    /// Samples along the stretch of each ray that the shadow map covers, 1 or more: where
+    /// the key and the moon are looked up in it.
+    pub steps: u32
+    /// Which of the per-pixel offset patterns this frame starts its samples at. A temporal
+    /// mode moves through them so that accumulation averages the pattern away. The others
+    /// hold one, which the upsample spreads over the four scene pixels each sample serves.
+    pub dither_frame: u32
+    /// Corners of the box that holds the haze: the fog, and the key's and the moon's light
+    /// in it. Outside it the air is clear, so the fog a pixel sees does not depend on how
+    /// far away the camera stands. Candle glows and the shaft keep to their own shapes.
+    pub bounds: [[f32; 3]; 2]
+    /// Light scattered toward the eye per unit of distance, as a share of the light
+    /// arriving, at the floor (y = 0).
+    pub scatter: f32
+    /// Share of the light behind it the air removes per unit of distance at the floor.
+    pub extinction: f32
+    /// The air thins with height y as `density_floor + (1 - density_floor) * exp(-height_falloff * y)`.
+    pub height_falloff: f32
+    pub density_floor: f32
+    /// Radiance arriving from every side: the haze where no light shines directly.
+    pub ambient: [f32; 3]
+    /// Henyey-Greenstein anisotropy of the key, the moon and the beam: 0 scatters evenly,
+    /// toward 1 scatters mostly onward, which brightens the air looking toward a light.
+    pub anisotropy: f32
+    /// How much drifting noise varies the density of the air in the shaft, where dust shows,
+    /// 0 for none, displaced by `noise_offset`: streaks along the light's way, which vary
+    /// `noise_frequency` times a unit along it and six times as often across it, and clumps
+    /// twice as wide as they are apart that drift through them three times as fast.
+    pub noise: f32
+    pub noise_frequency: f32
+    pub noise_offset: [f32; 3]
+    /// What the key light's and the moon's radiance are multiplied by, and how much of each
+    /// the shadow map removes where it shades: 0 leaves that light's fog whole.
+    pub key: f32
+    pub key_shadow: f32
+    pub moon: f32
+    pub moon_shadow: f32
+    /// What each candle's radiance is multiplied by. A candle's glow falls off as
+    /// `1 / (d² + point_core²)`, lowered so that it reaches zero `point_reach` away.
+    pub point: f32
+    pub point_core: f32
+    pub point_reach: f32
+    pub beam: VolumeBeam
+    /// Relative depth difference at which the upsample starts to downweight samples
+    /// behind the nearest layer of a silhouette.
+    pub depth_tolerance: f32
+}
+
+/// The frame of rays through a camera, as two lanes of `PostParams`: a point at view depth
+/// `d` seen at NDC `(x, y)` lies at `eye + d * (forward + (x + a[3]) * a.xyz + (y + b[3]) * b.xyz)`
+/// with `forward = normalize(cross(b.xyz, a.xyz))`. `view` and `projection` are the
+/// column-major matrices the scene was drawn with, sub-pixel jitter included.
+pub fn view_ray_frame(view: [f32; 16], projection: [f32; 16]) -> [[f32; 4]; 2] {
+    // The rows of a view matrix's rotation are the camera's right and up in world space.
+    let across = 1.0 / projection[0]
+    let upward = 1.0 / projection[5]
+    [
+        [view[0] * across, view[4] * across, view[8] * across, projection[8]],
+        [view[1] * upward, view[5] * upward, view[9] * upward, projection[9]],
+    ]
+}
+
+/// Appends the march: it reads the scene's view depth, the frame's lights and the shadow
+/// map and writes `T_VOLUME`, in-scattered light in rgb and what is left of the light behind
+/// it in alpha. `view` and `projection` are the matrices the scene was drawn with. Returns
+/// false when storage is full.
+pub fn emit_volumetric(
+    cfg: RenderConfig
+    view: [f32; 16]
+    projection: [f32; 16]
+    vol: Volumetrics
+    mut out_cmds: [GpuCmd]
+    mut out_post: [PostParams]
+    mut cmd_len: u64
+    mut post_len: u64
+) -> bool {
+    let scene = cfg.target(T_SCENE_Z)
+    let rays = view_ray_frame(view, projection)
+    let beam = vol.beam
+    let params = PostParams.zeroed()
+    params.v[0] = [beam.pool, beam.pool_sheen, scene.width.to_f32(), scene.height.to_f32()]
+    params.v[1] = rays[0]
+    params.v[2] = rays[1]
+    params.v[3] = [vol.steps.to_f32(), vol.dither_frame.to_f32(), vol.anisotropy, vol.noise]
+    params.v[4] = [vol.scatter, vol.extinction, vol.height_falloff, vol.density_floor]
+    params.v[5] = [vol.ambient[0], vol.ambient[1], vol.ambient[2], vol.noise_frequency]
+    params.v[6] = [vol.noise_offset[0], vol.noise_offset[1], vol.noise_offset[2], vol.point]
+    params.v[7] = [vol.bounds[0][0], vol.bounds[0][1], vol.bounds[0][2], vol.point_core]
+    params.v[8] = [vol.bounds[1][0], vol.bounds[1][1], vol.bounds[1][2], vol.point_reach]
+    params.v[9] = [vol.key, vol.key_shadow, vol.moon, vol.moon_shadow]
+    params.v[10] = [beam.color[0], beam.color[1], beam.color[2], beam.falloff]
+    params.v[11] = [beam.to_light[0], beam.to_light[1], beam.to_light[2], beam.spread]
+    params.v[12] = [beam.sill[0], beam.sill[1], beam.sill[2], beam.half_width]
+    params.v[13] = [beam.spring, beam.soft, beam.bar, beam.bar_spacing]
+    params.v[14] = [beam.blocker[0][0], beam.blocker[0][1], beam.blocker[0][2], beam.steps.to_f32()]
+    params.v[15] = [beam.blocker[1][0], beam.blocker[1][1], beam.blocker[1][2], beam.opening_depth]
+    let sources = post_sources(T_SCENE_Z, T_NONE, T_NONE, T_NONE)
+    emit_post(.Volumetric, T_VOLUME, sources, POST_BLEND_REPLACE, params, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+}
+
+/// Appends the upsample of `T_VOLUME` onto `T_SCENE`: the scene dimmed by the air in front of
+/// it plus the light the air scatters, each pixel taking those of the four low-resolution
+/// samples around it whose depth is its own. It runs before anything blooms the scene, in a
+/// frame with no temporal resolve to lay the air instead. Returns false when storage is full.
+pub fn emit_volumetric_apply(
+    cfg: RenderConfig
+    vol: Volumetrics
+    mut out_cmds: [GpuCmd]
+    mut out_post: [PostParams]
+    mut cmd_len: u64
+    mut post_len: u64
+) -> bool {
+    let volume = cfg.target(T_VOLUME)
+    let scene = cfg.target(T_SCENE)
+    let params = PostParams.zeroed()
+    params.v[0] = [volume.width.to_f32(), volume.height.to_f32(), scene.width.to_f32(), scene.height.to_f32()]
+    params.v[1] = [vol.depth_tolerance, 0.0, 0.0, 0.0]
+    let sources = post_sources(T_VOLUME, T_SCENE_Z, T_NONE, T_NONE)
+    emit_post(.VolumetricApply, T_SCENE, sources, POST_BLEND_OVER | POST_LOAD, params, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+}

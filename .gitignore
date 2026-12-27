@@ -1,0 +1,4 @@
+.blood/
+target/
+generated/
+.DS_Store

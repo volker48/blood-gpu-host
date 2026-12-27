@@ -1,0 +1,294 @@
+/// Render targets and static textures. Blood describes them; a host creates the GPU objects
+/// and recreates one whenever its descriptor changes.
+namespace gpu_host
+
+@repr(u32) @derive(Copy, Eq) pub enum TargetFormat {
+    Rgba16Float
+    Rgba8Unorm
+    R16Float
+    Depth32Float
+    /// The drawable, in whatever format the host presents.
+    Output
+    /// One channel at the full precision of an f32, for a value a frame reads back and adds
+    /// a little to. Every host can draw into it and read its nearest texel, and none can
+    /// filter it or blend into it without a feature it may lack, so `validate_frame` allows
+    /// it only as the destination of a draw that replaces and in the source slots a program
+    /// reads unfiltered.
+    R32Float
+}
+
+/// One render-target slot. `width == 0` marks a slot the current configuration does not use.
+@repr(C) @derive(Copy, Eq) pub struct TargetDesc {
+    pub width: u32
+    pub height: u32
+    pub format: TargetFormat
+    pub samples: u32
+}
+
+pub const T_OUTPUT: u32 = 0
+pub const T_SHADOW: u32 = 1
+pub const T_SCENE_MS: u32 = 2
+pub const T_SCENE: u32 = 3
+pub const T_DEPTH: u32 = 4
+pub const T_SCENE_Z: u32 = 5
+pub const T_REFLECT: u32 = 6
+pub const T_REFLECT_DEPTH: u32 = 7
+pub const T_VOLUME: u32 = 8
+pub const T_HISTORY_A: u32 = 9
+pub const T_HISTORY_B: u32 = 10
+pub const T_DOF_A: u32 = 11
+pub const T_DOF_B: u32 = 12
+pub const T_LUM_A: u32 = 13
+pub const T_LUM_B: u32 = 14
+pub const T_BLOOM_0: u32 = 15
+pub const T_LDR: u32 = 21
+pub const TARGET_COUNT: u32 = 22
+/// "No target" in a pass attachment.
+pub const T_NONE: u32 = 0xFFFFFFFF
+
+/// Bloom mips in use, `T_BLOOM_0` upward: every slot there is.
+pub const BLOOM_LEVELS: u32 = 6
+pub const MAX_DRAWABLE: u32 = 16384
+
+pub const UNUSED_TARGET: TargetDesc = TargetDesc { width: 0, height: 0, format: .Rgba16Float, samples: 0 }
+
+/// One descriptor per slot, indexed by target id: `TARGET_COUNT` of them.
+@derive(Copy) pub struct TargetTable {
+    pub slots: [TargetDesc; 22]
+}
+
+/// The table of a configuration that is not ready.
+pub const NO_TARGETS: TargetTable = TargetTable { slots: [UNUSED_TARGET; 22] }
+
+@repr(u32) @derive(Copy, Eq) pub enum TextureKind {
+    Tex2DArray
+    Tex3D
+    Cube
+}
+
+@repr(u32) @derive(Copy, Eq) pub enum TextureFormat {
+    Rgba8Unorm
+    Rgba16Float
+}
+
+/// One static texture whose pixels Blood writes. `width == 0` marks one with no pixels yet.
+@repr(C) @derive(Copy, Eq) pub struct TextureDesc {
+    pub kind: TextureKind
+    pub format: TextureFormat
+    pub width: u32
+    pub height: u32
+    pub depth_or_layers: u32
+    pub mip_levels: u32
+}
+
+pub const TEX_SURFACE: u32 = 0
+pub const TEX_GI_R: u32 = 1
+pub const TEX_GI_G: u32 = 2
+pub const TEX_GI_B: u32 = 3
+pub const TEX_GI_DYN_R: u32 = 4
+pub const TEX_GI_DYN_G: u32 = 5
+pub const TEX_GI_DYN_B: u32 = 6
+pub const TEX_ENVIRONMENT: u32 = 7
+pub const TEXTURE_COUNT: u32 = 8
+
+/// What a texture id past the table, or one with no pixels yet, describes.
+pub const NO_TEXTURE: TextureDesc = TextureDesc {
+    kind: .Tex3D, format: .Rgba16Float, width: 0, height: 0, depth_or_layers: 0, mip_levels: 0,
+}
+/// Each of `TEX_GI_DYN_R/G/B`: one colour channel of the dynamic probe grid, a texel per
+/// probe holding `[L0, L1x, L1y, L1z]`.
+pub const GI_DYN_TEXTURE: TextureDesc = TextureDesc {
+    kind: .Tex3D, format: .Rgba16Float, width: 5, height: 4, depth_or_layers: 2, mip_levels: 1,
+}
+
+pub const SURFACE_TEXTURE: TextureDesc = TextureDesc {
+    kind: .Tex2DArray, format: .Rgba8Unorm, width: SURFACE_SIZE, height: SURFACE_SIZE,
+    depth_or_layers: SURFACE_ARRAY_LAYERS, mip_levels: SURFACE_MIPS,
+}
+
+@repr(u32) @derive(Copy, Eq) pub enum AaMode {
+    None
+    Fxaa
+    Msaa4
+    Taa
+    Taau
+}
+
+/// Parses a host-supplied mode number.
+pub fn AaMode.from_u32(raw: u32) -> Option<AaMode> {
+    match raw {
+        0 => .Some(.None),
+        1 => .Some(.Fxaa),
+        2 => .Some(.Msaa4),
+        3 => .Some(.Taa),
+        4 => .Some(.Taau),
+        _ => .None,
+    }
+}
+
+/// The render scale of `Taau`: it draws the scene at this share of each side of the
+/// drawable and accumulates it up to full size.
+pub const TAAU_SCALE: f32 = 0.67
+/// The least render scale a temporal mode may be lowered to.
+pub const MIN_RENDER_SCALE: f32 = 0.5
+
+/// Whether `mode` accumulates frames: it jitters the camera and resolves each frame onto
+/// the history of those before it.
+pub fn AaMode.temporal(mode: AaMode) -> bool {
+    mode == .Taa || mode == .Taau
+}
+
+/// The render scale `mode` starts at and never exceeds.
+pub fn AaMode.max_scale(mode: AaMode) -> f32 {
+    if mode == .Taau { TAAU_SCALE } else { 1.0 }
+}
+
+/// The least render scale of `mode`. Only the temporal modes can rebuild a full-size
+/// image from a smaller one.
+pub fn AaMode.min_scale(mode: AaMode) -> f32 {
+    if mode.temporal() { MIN_RENDER_SCALE } else { 1.0 }
+}
+
+/// Device capability bit: render targets may have four samples per pixel.
+pub const CAP_MSAA4: u32 = 1
+/// Every capability bit.
+pub const CAPS: u32 = 1
+
+/// What decides the target table: the drawable size in pixels, what the device can do, the
+/// anti-aliasing mode and the render scale. A new configuration has no targets until
+/// `set_drawable` and `set_caps` have both succeeded.
+@repr(C) @derive(Copy) pub struct RenderConfig {
+    priv width: u32
+    priv height: u32
+    priv caps: u32
+    priv caps_known: u32
+    priv mode: AaMode
+    priv scale: f32
+}
+
+pub fn RenderConfig.new() -> RenderConfig {
+    RenderConfig { width: 0, height: 0, caps: 0, caps_known: 0, mode: .None, scale: 1.0 }
+}
+
+/// Returns false, changing nothing, unless both sides are in `1..=MAX_DRAWABLE`.
+pub fn RenderConfig.set_drawable(mut cfg: RenderConfig, width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || width > MAX_DRAWABLE || height > MAX_DRAWABLE { return false }
+    cfg.width = width
+    cfg.height = height
+    true
+}
+
+/// Records what the device can do, as `CAP_*` bits, and selects the default anti-aliasing
+/// mode, `Taa` at full scale, which every device renders. Returns false, changing nothing,
+/// for bits that name no capability.
+pub fn RenderConfig.set_caps(mut cfg: RenderConfig, caps: u32) -> bool {
+    if (caps & CAPS) != caps { return false }
+    cfg.caps = caps
+    cfg.caps_known = 1
+    cfg.mode = .Taa
+    cfg.scale = AaMode.Taa.max_scale()
+    true
+}
+
+/// Whether this device can render in `mode`: every mode but `Msaa4`, which needs `CAP_MSAA4`.
+pub fn RenderConfig.allows(cfg: RenderConfig, mode: AaMode) -> bool {
+    mode != .Msaa4 || (cfg.caps & CAP_MSAA4) != 0
+}
+
+/// Selects `mode` at its full render scale. Returns false, changing nothing, for a mode the
+/// device cannot render.
+pub fn RenderConfig.set_aa(mut cfg: RenderConfig, mode: AaMode) -> bool {
+    if !cfg.allows(mode) { return false }
+    cfg.mode = mode
+    cfg.scale = mode.max_scale()
+    true
+}
+
+/// Sets the share of each side of the drawable the scene is drawn at. Returns false,
+/// changing nothing, for a scale outside the mode's `min_scale()..=max_scale()`.
+pub fn RenderConfig.set_scale(mut cfg: RenderConfig, scale: f32) -> bool {
+    if !(scale >= cfg.mode.min_scale() && scale <= cfg.mode.max_scale()) { return false }
+    cfg.scale = scale
+    true
+}
+
+pub fn RenderConfig.aa(cfg: RenderConfig) -> AaMode { cfg.mode }
+pub fn RenderConfig.has_drawable(cfg: RenderConfig) -> bool { cfg.width != 0 }
+/// True once the drawable size and the device's capabilities are both known.
+pub fn RenderConfig.ready(cfg: RenderConfig) -> bool { cfg.width != 0 && cfg.caps_known != 0 }
+pub fn RenderConfig.render_scale(cfg: RenderConfig) -> f32 { cfg.scale }
+
+priv fn scaled(side: u32, scale: f32) -> u32 {
+    let px = (side.to_f32() * scale + 0.5).to_u32()
+    if px == 0 { 1 } else { px }
+}
+
+priv fn halved(side: u32, times: u32) -> u32 {
+    let px = side >> times
+    if px == 0 { 1 } else { px }
+}
+
+/// Samples per pixel of the scene passes.
+pub fn RenderConfig.scene_samples(cfg: RenderConfig) -> u32 {
+    if cfg.mode == .Msaa4 { 4 } else { 1 }
+}
+
+/// The colour target scene passes draw into.
+pub fn RenderConfig.scene_color(cfg: RenderConfig) -> u32 {
+    if cfg.mode == .Msaa4 { T_SCENE_MS } else { T_SCENE }
+}
+
+/// Where the last scene pass resolves, or `T_NONE` when it already draws into `T_SCENE`.
+pub fn RenderConfig.scene_resolve(cfg: RenderConfig) -> u32 {
+    if cfg.mode == .Msaa4 { T_SCENE } else { T_NONE }
+}
+
+/// The descriptor of slot `id`. Slots the configuration does not use, ids past
+/// `TARGET_COUNT` and every slot of a configuration that is not `ready` have `width == 0`.
+pub fn RenderConfig.target(cfg: RenderConfig, id: u32) -> TargetDesc {
+    if !cfg.ready() { return UNUSED_TARGET }
+    let rw = scaled(cfg.width, cfg.scale)
+    let rh = scaled(cfg.height, cfg.scale)
+    if id >= T_BLOOM_0 && id < T_BLOOM_0 + BLOOM_LEVELS {
+        let level = id - T_BLOOM_0 + 1
+        return TargetDesc { width: halved(cfg.width, level), height: halved(cfg.height, level), format: .Rgba16Float, samples: 1 }
+    }
+    match id {
+        T_OUTPUT => TargetDesc { width: cfg.width, height: cfg.height, format: .Output, samples: 1 },
+        T_SHADOW => TargetDesc { width: SHADOW_SIZE, height: SHADOW_SIZE, format: .Depth32Float, samples: 1 },
+        T_SCENE_MS => if cfg.mode == .Msaa4 {
+            TargetDesc { width: rw, height: rh, format: .Rgba16Float, samples: 4 }
+        } else {
+            UNUSED_TARGET
+        },
+        T_SCENE => TargetDesc { width: rw, height: rh, format: .Rgba16Float, samples: 1 },
+        T_DEPTH => TargetDesc { width: rw, height: rh, format: .Depth32Float, samples: cfg.scene_samples() },
+        T_SCENE_Z => TargetDesc { width: rw, height: rh, format: .R16Float, samples: 1 },
+        T_REFLECT => TargetDesc { width: halved(rw, 1), height: halved(rh, 1), format: .Rgba16Float, samples: 1 },
+        T_REFLECT_DEPTH => TargetDesc { width: halved(rw, 1), height: halved(rh, 1), format: .Depth32Float, samples: 1 },
+        T_VOLUME => TargetDesc { width: halved(rw, 1), height: halved(rh, 1), format: .Rgba16Float, samples: 1 },
+        T_HISTORY_A | T_HISTORY_B => if cfg.mode.temporal() {
+            TargetDesc { width: cfg.width, height: cfg.height, format: .Rgba16Float, samples: 1 }
+        } else {
+            UNUSED_TARGET
+        },
+        T_DOF_A | T_DOF_B => TargetDesc { width: halved(cfg.width, 1), height: halved(cfg.height, 1), format: .Rgba16Float, samples: 1 },
+        // What each frame adds to the adapted luminance is smaller than a half float's steps.
+        T_LUM_A | T_LUM_B => TargetDesc { width: 1, height: 1, format: .R32Float, samples: 1 },
+        T_LDR => if cfg.mode == .Fxaa {
+            TargetDesc { width: cfg.width, height: cfg.height, format: .Rgba8Unorm, samples: 1 }
+        } else {
+            UNUSED_TARGET
+        },
+        _ => UNUSED_TARGET,
+    }
+}
+
+/// The descriptor of every slot, indexed by target id.
+pub fn RenderConfig.targets(cfg: RenderConfig) -> TargetTable {
+    let table = NO_TARGETS
+    for id in 0..TARGET_COUNT {
+        table.slots[id.to_u64()] = cfg.target(id)
+    }
+    table
+}

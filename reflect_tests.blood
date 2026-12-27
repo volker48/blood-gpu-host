@@ -1,0 +1,391 @@
+namespace gpu_host
+
+priv fn mat_times(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out = [0.0f32; 16]
+    for col in 0u64..4 {
+        for row in 0u64..4 {
+            let sum: f32 = 0.0
+            for k in 0u64..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k]
+            }
+            out[col * 4 + row] = sum
+        }
+    }
+    out
+}
+
+priv fn clip_of(m: [f32; 16], p: [f32; 3]) -> [f32; 4] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+        m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15],
+    ]
+}
+
+priv fn about(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 0.0001 * (1.0 + a.abs() + b.abs())
+}
+
+/// The view-projection of a camera at `eye` that looks along -z, tipped down by `pitch`
+/// radians, through a lens of `zoom` shifted up by `shift`, with depth from 1 to 90.
+priv fn tipped_camera(eye: [f32; 3], pitch: f32, zoom: f32, shift: f32) -> [f32; 16] {
+    let c = pitch.cos()
+    let s = pitch.sin()
+    // Rows of the rotation: right, up and back.
+    let view = IDENTITY
+    view[5] = c
+    view[9] = -s
+    view[6] = s
+    view[10] = c
+    view[12] = -eye[0]
+    view[13] = -(c * eye[1] - s * eye[2])
+    view[14] = -(s * eye[1] + c * eye[2])
+    let lens = projection(1.0, 90.0)
+    lens[0] = zoom
+    lens[5] = zoom
+    lens[9] = shift
+    mat_times(lens, view)
+}
+
+priv const EYE: [f32; 3] = [0.0, 8.0, 24.0]
+
+/// A camera in front of a room, looking a little down at its floor.
+priv fn room_camera() -> [f32; 16] { tipped_camera(EYE, 0.3, 4.0, 0.1) }
+
+/// The lens of `room_camera`, which is as wide as it is high, and the size of its mirror image.
+priv const LENS: [f32; 16] = [4.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+priv const IMAGE: [u32; 2] = [800, 800]
+
+test "mirroring twice is the identity, the plane's points stay put and handedness flips" {
+    for height in [0.0f32, 1.5, -2.0] {
+        let m = mirror_matrix(height)
+        let twice = mat_times(m, m)
+        for i in 0u64..16 { assert about(twice[i], IDENTITY[i]) }
+        for p in [[3.0f32, height, -4.0], [-7.5, height, 0.25]] {
+            let q = clip_of(m, p)
+            assert q == [p[0], p[1], p[2], 1.0]
+        }
+        // A point as far above the plane lands as far below it.
+        assert clip_of(m, [1.0, height + 2.5, 3.0]) == [1.0, height - 2.5, 3.0, 1.0]
+        let det = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) +
+            m[8] * (m[1] * m[6] - m[5] * m[2])
+        assert det == -1.0
+    }
+}
+
+test "the mirror image shows every point where its mirror image lies, and depth is height above the lifted plane" {
+    for height in [0.0f32, 0.75] {
+        let vp = room_camera()
+        let image = mirrored_view_proj(vp, height)
+        let flip = mirror_matrix(height)
+        for p in [[0.0f32, 2.0, 0.0], [-5.0, 0.4, 3.0], [6.0, 9.0, -2.0], [1.0, -3.0, 1.0]] {
+            let got = clip_of(image, p)
+            let turned = clip_of(flip, p)
+            let want = clip_of(vp, [turned[0], turned[1], turned[2]])
+            assert about(got[0], want[0]) && about(got[1], want[1]) && about(got[3], want[3])
+            assert about(got[2], (p[1] - height - MIRROR_LIFT) / MIRROR_REACH)
+        }
+        // The lifted plane has depth 0, so the floor itself and all beneath it is cut off, and
+        // nothing that stands in the room reaches depth 1.
+        assert about(clip_of(image, [2.0, height + MIRROR_LIFT, 1.0])[2], 0.0)
+        assert clip_of(image, [2.0, height, 1.0])[2] < 0.0 && clip_of(image, [2.0, height - 4.0, 1.0])[2] < 0.0
+        let top = clip_of(image, [0.0, height + 14.0, -2.0])
+        assert top[2] > 0.0 && top[2] < top[3]
+
+        // Along a ray from the mirrored eye, what is nearer has the lesser depth.
+        let from: [f32; 3] = [EYE[0], 2.0 * height - EYE[1], EYE[2]]
+        let toward: [f32; 3] = [3.0, height + 1.0, -1.0]
+        let last: f32 = -1.0
+        for step in 1u32..=8 {
+            let t = 0.9 + step.to_f32() * 0.15
+            let p = clip_of(image, [
+                from[0] + (toward[0] - from[0]) * t, from[1] + (toward[1] - from[1]) * t, from[2] + (toward[2] - from[2]) * t,
+            ])
+            let depth = p[2] / p[3]
+            assert p[3] > 0.0 && depth > last
+            last = depth
+        }
+    }
+}
+
+test "the floor's window is the part of it on screen" {
+    let vp = room_camera()
+    // A floor that fills the view below the horizon reaches both sides and the bottom edge.
+    let .Some(wide) = floor_window(vp, 0.0, [-40.0, -3.0], [40.0, 30.0]) else {
+        assert false
+        return
+    }
+    assert about(wide[0], -1.0) && about(wide[2], 1.0) && about(wide[1], -1.0)
+    // Its far edge lies where that edge's points show.
+    let edge = clip_of(vp, [0.0, 0.0, -3.0])
+    assert about(wide[3], edge[1] / edge[3]) && wide[3] < 1.0
+
+    // A small one keeps its own outline.
+    let .Some(patch) = floor_window(vp, 0.0, [-1.0, 0.0], [1.0, 2.0]) else {
+        assert false
+        return
+    }
+    assert patch[0] > -0.5 && patch[2] < 0.5 && patch[1] > -1.0 && patch[3] < wide[3]
+    assert about(patch[0], -patch[2])
+
+    // None of a floor behind the camera, beside the view or under a camera that looks up.
+    assert floor_window(vp, 0.0, [-5.0, 30.0], [5.0, 60.0]) is .None
+    assert floor_window(vp, 0.0, [50.0, -3.0], [60.0, 5.0]) is .None
+    assert floor_window(tipped_camera(EYE, -0.6, 4.0, 0.0), 0.0, [-40.0, -3.0], [40.0, 30.0]) is .None
+}
+
+priv const SHINE: Reflections = Reflections {
+    strength: 1.0, polish: 0.08, grazing: 0.5, bend: 0.5, spread: 0.05, max_blur: 0.02, min_blur: 1.5, taps: 6, dither_frame: 3,
+    fade_from: 5.0, fade_to: 9.0, edge: 0.03, candles: 2,
+}
+
+test "a frame has a mirror only when it is on, the eye is above it and its surface is in view" {
+    let vp = room_camera()
+    let min: [f32; 2] = [-40.0, -3.0]
+    let max: [f32; 2] = [40.0, 30.0]
+    let .Some(mirror) = Mirror.plan(SHINE, vp, LENS, IMAGE, EYE, 0.0, min, max) else {
+        assert false
+        return
+    }
+    assert mirror.height == 0.0 && mirror.view_proj == vp && mirror.tuning.taps == 6
+    // The window is the floor's, widened by the blur and kept on screen.
+    let .Some(seen) = floor_window(vp, 0.0, min, max) else {
+        assert false
+        return
+    }
+    assert mirror.window[0] == -1.0 && mirror.window[1] == -1.0 && mirror.window[2] == 1.0
+    assert about(mirror.window[3], seen[3] + SHINE.reach(LENS, IMAGE)[1])
+
+    let off = SHINE
+    off.strength = 0.0
+    assert Mirror.plan(off, vp, LENS, IMAGE, EYE, 0.0, min, max) is .None
+    // An eye at or under the plane sees its underside.
+    assert Mirror.plan(SHINE, vp, LENS, IMAGE, [0.0, MIRROR_LIFT, 24.0], 0.0, min, max) is .None
+    assert Mirror.plan(SHINE, vp, LENS, IMAGE, EYE, 9.0, min, max) is .None
+    assert Mirror.plan(SHINE, vp, LENS, IMAGE, EYE, 0.0, [50.0, -3.0], [60.0, 5.0]) is .None
+    assert Mirror.plan(SHINE, tipped_camera(EYE, -0.6, 4.0, 0.0), LENS, IMAGE, EYE, 0.0, min, max) is .None
+}
+
+test "the mirror shows what stands on the floor in view and not what is too high, aside or beneath" {
+    let .Some(mirror) = Mirror.plan(SHINE, room_camera(), LENS, IMAGE, EYE, 0.0, [-40.0, -3.0], [40.0, 30.0]) else {
+        assert false
+        return
+    }
+    // Two objects touch the floor at different positions.
+    assert mirror.shows([-1.0, 0.0, 0.0], [1.0, 1.2, 1.0])
+    assert mirror.shows([-3.0, 0.0, -1.0], [3.0, 13.0, 1.0])
+    // A shelf's worth of things high up: their image lies under the bottom of the screen.
+    assert !mirror.shows([-1.0, 10.0, 0.0], [1.0, 11.0, 1.0])
+    // Far to one side, and behind the back of the floor's far edge, above the window.
+    assert !mirror.shows([40.0, 0.0, 0.0], [42.0, 1.0, 1.0])
+    // Flat on the floor or under it.
+    assert !mirror.shows([-1.0, 0.0, 0.0], [1.0, MIRROR_LIFT, 1.0])
+    assert !mirror.shows([-1.0, -2.0, 0.0], [1.0, -0.5, 1.0])
+    // What reaches behind the eye is not judged.
+    assert mirror.shows([-1.0, 0.0, 20.0], [1.0, 9.0, 30.0])
+
+    // A window that is a small patch of floor shows only what mirrors into it.
+    let .Some(patch) = Mirror.plan(SHINE, room_camera(), LENS, IMAGE, EYE, 0.0, [-1.0, 4.0], [1.0, 6.0]) else {
+        assert false
+        return
+    }
+    assert patch.shows([-0.5, 0.0, 1.0], [0.5, 1.5, 2.0]) && !patch.shows([8.0, 0.0, 1.0], [9.0, 1.5, 2.0])
+}
+
+test "the mirror's window reaches as far beside the floor as the floor reads its image, on each axis" {
+    // The relief moves a read by a quarter of the blur radius at most. The spiral adds a radius,
+    // each as a share of the image, which is half as far as the screen's -1 to 1. A texel more
+    // holds the filter's footprint.
+    let square = SHINE.reach(LENS, IMAGE)
+    assert about(square[0], 2.0 * (0.025 + 1.0 / 800.0)) && square[1] == square[0]
+    // A view twice as high as wide reads twice as far across it.
+    let tall = LENS
+    tall[0] = 8.0
+    let narrow: [u32; 2] = [400, 800]
+    let portrait = SHINE.reach(tall, narrow)
+    assert about(portrait[0], 2.0 * (0.05 + 1.0 / 400.0)) && about(portrait[1], square[1])
+    // A blur finer than the least there is spreads by that many texels instead.
+    let coarse: [u32; 2] = [40, 40]
+    assert about(SHINE.reach(LENS, coarse)[0], 2.0 * (1.25 * 1.5 / 40.0 + 1.0 / 40.0))
+
+    // A patch of floor in the middle of that portrait view, and a box whose mirror image
+    // stands just beside it: nearer than the floor reads, so it is drawn.
+    let vp = tipped_camera(EYE, 0.3, 4.0, 0.1)
+    for col in 0u64..4 { vp[col * 4] *= 2.0 }
+    let min: [f32; 2] = [-1.0, 4.0]
+    let max: [f32; 2] = [1.0, 6.0]
+    let .Some(seen) = floor_window(vp, 0.0, min, max) else {
+        assert false
+        return
+    }
+    let .Some(patch) = Mirror.plan(SHINE, vp, tall, narrow, EYE, 0.0, min, max) else {
+        assert false
+        return
+    }
+    assert about(patch.window[2], seen[2] + portrait[0]) && about(patch.window[0], seen[0] - portrait[0])
+    assert about(patch.window[3], seen[3] + portrait[1]) && about(patch.window[1], seen[1] - portrait[1])
+    // The left edge of each box, at the floor's near edge, in the screen's -1 to 1.
+    let near = clip_of(vp, [1.0, 0.0, 6.0])
+    let across = near[0] / near[3]
+    let step = vp[0] / near[3]
+    // 0.095 past the patch, reached only by the bend plus the spiral.
+    let beside = 1.0 + 0.095 / step
+    assert about((clip_of(vp, [beside, 0.0, 6.0])[0] / near[3]) - across, 0.095)
+    assert patch.shows([beside, 0.0, 5.9], [beside + 0.5, 1.0, 6.0])
+    let past = 1.0 + (portrait[0] + 0.05) / step
+    assert !patch.shows([past, 0.0, 5.9], [past + 0.5, 1.0, 6.0])
+}
+
+test "the mirror image's targets are half the scene's in every mode and at every render scale" {
+    for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4, AaMode.Taa] {
+        let cfg = config(2360, 1640, mode)
+        assert cfg.target(T_REFLECT) == TargetDesc { width: 1180, height: 820, format: .Rgba16Float, samples: 1 }
+        assert cfg.target(T_REFLECT_DEPTH) == TargetDesc { width: 1180, height: 820, format: .Depth32Float, samples: 1 }
+    }
+    let up = config(2360, 1640, .Taau)
+    assert up.target(T_SCENE).width == 1581 && up.target(T_SCENE).height == 1099
+    assert up.target(T_REFLECT).width == 790 && up.target(T_REFLECT).height == 549
+    assert up.target(T_REFLECT_DEPTH).width == 790 && up.target(T_REFLECT_DEPTH).height == 549
+    assert up.set_scale(0.5)
+    assert up.target(T_REFLECT).width == 590 && up.target(T_REFLECT_DEPTH).height == 410
+    let dot = config(1, 1, .Taa)
+    assert dot.target(T_REFLECT).width == 1 && dot.target(T_REFLECT_DEPTH).height == 1
+    assert RenderConfig.new().target(T_REFLECT).width == 0
+}
+
+priv const FLAME_OBJECT: InstanceData = InstanceData { transform: IDENTITY, tint: [1.0; 4], flags: 0, layer: .Flame }
+
+priv fn record_mirror(mut b: CommandBuffer, cfg: RenderConfig, with_flames: bool) {
+    let opaque = mirror_pass(.ReflectOpaque, true)
+    b.begin_pass(if with_flames { opaque } else { mirror_closing(opaque) })
+    b.set_uniforms(SceneUniforms.storybook_raw(0.0))
+    b.draw_indexed_instanced(Draw { mesh: 4, first_index: 0, index_count: 3, first_instance: 0, instance_count: 1 })
+    b.end_pass()
+    if with_flames {
+        b.begin_pass(mirror_closing(mirror_pass(.ReflectFlame, false)))
+        b.set_uniforms(SceneUniforms.storybook_raw(0.0))
+        b.draw_indexed_instanced(Draw { mesh: 4, first_index: 0, index_count: 3, first_instance: 1, instance_count: 1 })
+        b.end_pass()
+    }
+    b.begin_pass(cfg.closing(cfg.scene_pass(.Opaque, true)))
+    b.set_uniforms(SceneUniforms.storybook_raw(0.0))
+    b.draw_indexed_instanced(Draw { mesh: 4, first_index: 0, index_count: 3, first_instance: 0, instance_count: 1 })
+    b.end_pass()
+}
+
+test "the mirror image is drawn before the scene, into its own targets, and keeps depth only between its passes" {
+    let first = mirror_pass(.ReflectOpaque, true)
+    assert first == PassBegin {
+        kind: .ReflectOpaque, color: T_REFLECT, resolve: T_NONE, depth: T_REFLECT_DEPTH, flags: PASS_STORE_DEPTH,
+    }
+    let flames = mirror_pass(.ReflectFlame, false)
+    assert flames.color == T_REFLECT && flames.depth == T_REFLECT_DEPTH && flames.resolve == T_NONE
+    assert flames.flags == PASS_LOAD_COLOR | PASS_LOAD_DEPTH | PASS_STORE_DEPTH
+    assert mirror_closing(first).flags == 0 && mirror_closing(flames).flags == PASS_LOAD_COLOR | PASS_LOAD_DEPTH
+    assert mirror_closing(flames).kind == .ReflectFlame && mirror_closing(first).color == T_REFLECT
+
+    provide { RecordingGpuHost } {
+        for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4, AaMode.Taa, AaMode.Taau] {
+            let cfg = config(642, 361, mode)
+            let state = GpuState.new()
+            GpuHost.configure(mut state, cfg)
+            GpuHost.upload(mut state, TRIANGLE, [VERTEX, VERTEX, VERTEX], [0, 1, 2])?
+            for with_flames in [true, false] {
+                let b = CommandBuffer.new()
+                record_mirror(mut b, cfg, with_flames)
+                let stats = GpuHost.submit(mut state, b, [OBJECT, FLAME_OBJECT])?
+                let passes: u64 = if with_flames { 3 } else { 2 }
+                assert stats.passes == passes && stats.draws == passes
+                let drawn = state.draws()
+                assert drawn[0].pass == .ReflectOpaque && drawn[drawn.len() - 1].pass == .Opaque
+                if with_flames { assert drawn[1].pass == .ReflectFlame }
+            }
+            // A mirror pass takes the layers of the scene pass it mirrors.
+            let wrong = CommandBuffer.new()
+            wrong.begin_pass(mirror_closing(mirror_pass(.ReflectOpaque, true)))
+            wrong.set_uniforms(SceneUniforms.storybook_raw(0.0))
+            wrong.draw_indexed_instanced(Draw { mesh: 4, first_index: 0, index_count: 3, first_instance: 1, instance_count: 1 })
+            wrong.end_pass()
+            let refused = try GpuHost.submit(mut state, wrong, [OBJECT, FLAME_OBJECT])
+            assert refused is .Err(.WrongLayer)
+        }
+    }
+    // Its targets cannot be swapped for the scene's, which differ in size.
+    let cfg = config(640, 360, .Taa)
+    let mixed = mirror_pass(.ReflectOpaque, true)
+    mixed.depth = T_DEPTH
+    assert pass_error(cfg, mixed) is .Some(.TargetMismatch(4))
+}
+
+test "the scene's uniforms tell the floor how to read the mirror, and the image's how to draw it" {
+    let vp = room_camera()
+    let .Some(mirror) = Mirror.plan(SHINE, vp, LENS, IMAGE, EYE, 0.0, [-40.0, -3.0], [40.0, 30.0]) else {
+        assert false
+        return
+    }
+    let plain = SceneUniforms.storybook_raw(0.0)
+    assert plain.mirror == NO_MIRROR_LANES && plain.mirror[0][0] == 0.0
+
+    let scene = SceneUniforms.storybook_raw(0.0)
+    scene.view_proj = vp
+    scene.camera_pos = EYE
+    scene.candle_count = 4
+    scene.candle_pos = [[1.0, 9.0, 0.0, 0.0], [2.0, 1.0, 0.0, 0.0], [3.0, 6.0, 0.0, 0.0], [4.0, 1.0, 0.0, 0.0], [5.0, 0.5, 0.0, 0.0], [0.0; 4]]
+    scene.candle_color = [[9.0, 2.0, 1.0, 0.0], [3.0, 1.0, 0.2, 0.0], [0.1, 0.1, 0.1, 0.0], [1.0, 2.0, 0.5, 0.0], [9.0; 4], [0.0; 4]]
+    let lens = projection(1.0, 90.0)
+    lens[0] = 2.0
+    lens[5] = 4.0
+    scene.set_mirror(mirror, lens)
+    assert scene.mirror_view_proj == vp
+    assert scene.mirror[0] == [1.0, 0.08, 0.5, 0.0]
+    // Blur per unit of a ray's share of the way, across and up the image, and the most of it.
+    assert about(scene.mirror[1][0], 0.05) && about(scene.mirror[1][1], 0.1)
+    assert about(scene.mirror[1][2], 0.01) && about(scene.mirror[1][3], 0.02)
+    assert scene.mirror[2] == [5.0, 9.0, 6.0, 3.0] && scene.mirror[3] == [0.0, 0.03, 1.5, 0.5]
+
+    let image = scene.mirrored(mirror)
+    assert image.view_proj == mirrored_view_proj(vp, 0.0)
+    assert image.camera_pos == [EYE[0], -EYE[1], EYE[2]]
+    // The image is marked as one, reads no image itself and knows the plane and the height scale.
+    assert image.mirror[0] == [0.0, 0.0, 0.0, 1.0] && image.mirror[1] == [0.0; 4]
+    assert image.mirror[2] == [0.0, 9.0, 0.0, 0.0] && image.mirror[3] == [0.0; 4]
+    // The two of the four lit candles nearest the plane, however bright, the earlier first
+    // of two as near. The fifth slot is not lit.
+    assert image.candle_count == 2
+    assert image.candle_pos[0][0] == 2.0 && image.candle_color[0] == [3.0, 1.0, 0.2, 0.0]
+    assert image.candle_pos[1][0] == 4.0 && image.candle_color[1] == [1.0, 2.0, 0.5, 0.0]
+    // A flame's flicker changes its colour and not which candles are kept.
+    let flickered = scene.clone()
+    flickered.candle_color[3] = [0.01, 0.01, 0.01, 0.0]
+    flickered.candle_color[2] = [20.0, 20.0, 20.0, 0.0]
+    let later = flickered.mirrored(mirror)
+    assert later.candle_pos[0][0] == 2.0 && later.candle_pos[1][0] == 4.0
+    // Above a raised plane the nearest are others.
+    let .Some(high) = Mirror.plan(SHINE, vp, LENS, IMAGE, EYE, 7.0, [-40.0, -3.0], [40.0, 30.0]) else {
+        assert false
+        return
+    }
+    let upper = scene.mirrored(high)
+    assert upper.candle_pos[0][0] == 3.0 && upper.candle_pos[1][0] == 1.0
+    // Everything else is the scene's: its lights, shadows and materials.
+    assert image.key_color == scene.key_color && image.shadow_matrix == scene.shadow_matrix
+    assert image.boards == scene.boards && image.dark == scene.dark
+
+    // A plane off the ground mirrors the eye about itself.
+    let .Some(raised) = Mirror.plan(SHINE, vp, LENS, IMAGE, EYE, 1.0, [-40.0, -3.0], [40.0, 30.0]) else {
+        assert false
+        return
+    }
+    let lifted = scene.mirrored(raised)
+    assert lifted.camera_pos[1] == 2.0 - EYE[1] && lifted.mirror[3][0] == 1.0
+
+    // Fewer candles than the mirror may keep are all kept.
+    let all = SHINE
+    all.candles = 6
+    let .Some(bright) = Mirror.plan(all, vp, LENS, IMAGE, EYE, 0.0, [-40.0, -3.0], [40.0, 30.0]) else {
+        assert false
+        return
+    }
+    assert scene.mirrored(bright).candle_count == 4
+}

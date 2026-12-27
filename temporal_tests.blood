@@ -1,0 +1,323 @@
+namespace gpu_host
+
+priv fn close(a: f32, b: f32, tolerance: f32) -> bool {
+    (a - b).abs() <= tolerance
+}
+
+/// A camera at `eye` looking down -z through a 90 degree projection with planes at 1 and
+/// 90: enough of a view-projection to move points the way a real one does.
+priv fn camera(eye: [f32; 3]) -> [f32; 16] {
+    let m = [0.0f32; 16]
+    m[0] = 1.0
+    m[5] = 1.0
+    m[10] = -90.0 / 89.0
+    m[11] = -1.0
+    m[12] = -eye[0]
+    m[13] = -eye[1]
+    m[14] = -90.0 / 89.0 + eye[2] * 90.0 / 89.0
+    m[15] = eye[2]
+    m
+}
+
+priv fn transform(m: [f32; 16], p: [f32; 4]) -> [f32; 4] {
+    let out = [0.0f32; 4]
+    for row in 0u64..4 {
+        for col in 0u64..4 {
+            out[row] += m[col * 4 + row] * p[col]
+        }
+    }
+    out
+}
+
+test "jitter has zero mean, stays within half a pixel and repeats every sixteen frames" {
+    assert JITTER_PERIOD == 16
+    let sum: [f32; 2] = [0.0, 0.0]
+    for i in 0..JITTER_PERIOD {
+        let j = taa_jitter(i)
+        assert j[0].abs() < 0.5 && j[1].abs() < 0.5
+        sum[0] += j[0]
+        sum[1] += j[1]
+        assert taa_jitter(i + JITTER_PERIOD) == j && taa_jitter(i + 5 * JITTER_PERIOD) == j
+        // No two frames of a cycle sample the same place.
+        for other in 0..i {
+            let k = taa_jitter(other)
+            assert (k[0] - j[0]).abs() > 0.01 || (k[1] - j[1]).abs() > 0.01
+        }
+    }
+    assert sum[0].abs() < 0.0001 && sum[1].abs() < 0.0001
+    // The first sample is Halton(2, 3)'s (1/2, 1/3), less the cycle's mean.
+    assert close(taa_jitter(0)[0], 0.5 - 0.470703125, 0.00001)
+    assert close(taa_jitter(0)[1], 1.0 / 3.0 - 0.462962963, 0.00001)
+    // The cycle covers the pixel: samples fall in all four quarters of it.
+    let quarters = [false; 4]
+    for i in 0..JITTER_PERIOD {
+        let j = taa_jitter(i)
+        let x: u64 = if j[0] > 0.0 { 1 } else { 0 }
+        let y: u64 = if j[1] > 0.0 { 2 } else { 0 }
+        quarters[x + y] = true
+    }
+    assert quarters[0] && quarters[1] && quarters[2] && quarters[3]
+}
+
+test "a jittered projection moves the image against the sample offset and leaves depth alone" {
+    // A camera at the origin is a projection alone: its clip w is the view depth.
+    let view = camera([0.0, 0.0, 0.0])
+    let point: [f32; 4] = [0.4, -0.3, -2.0, 1.0]
+    let plain = transform(view, point)
+    // Half a pixel right and a quarter down on a 200 by 100 target.
+    let moved = transform(jittered(view, [0.5, 0.25], 200, 100), point)
+    assert moved[2] == plain[2] && moved[3] == plain[3]
+    let ndc_x = moved[0] / moved[3] - plain[0] / plain[3]
+    let ndc_y = moved[1] / moved[3] - plain[1] / plain[3]
+    // NDC spans two units over the target, with y up: the image moves left and up, so the
+    // centre of a pixel sees what lay right of and below it.
+    assert close(ndc_x, -0.5 * 2.0 / 200.0, 0.000001)
+    assert close(ndc_y, 0.25 * 2.0 / 100.0, 0.000001)
+    assert jittered(view, [0.0, 0.0], 200, 100) == view
+}
+
+test "reprojection is the identity at rest and follows the camera when it moves" {
+    let now = camera([0.5, 0.2, 6.0])
+    assert reprojection(now, now) is .Some(same) && same == IDENTITY
+    let before = camera([0.1, -0.3, 7.5])
+    let .Some(back) = reprojection(now, before) else {
+        assert false
+        return
+    }
+    for point in [[0.0f32, 0.0, 0.0, 1.0], [2.0, 1.0, -3.0, 1.0], [-4.0, 2.5, -20.0, 1.0], [0.3, -1.0, 4.0, 1.0]] {
+        let was = transform(before, point)
+        let got = transform(back, transform(now, point))
+        for lane in 0u64..4 {
+            assert close(got[lane], was[lane], 0.0005 * (1.0 + was[lane].abs()))
+        }
+    }
+    // A camera with no volume has no way back, not even to itself.
+    assert reprojection([0.0; 16], before) is .None
+    assert reprojection([0.0; 16], [0.0; 16]) is .None
+    let flat = now
+    for row in 0u64..4 { flat[8 + row] = 0.0 }
+    assert reprojection(flat, flat) is .None
+}
+
+test "history is valid only for the frame after one committed at the same size and scene" {
+    let cfg = config(640, 360, .Taa)
+    let view = camera([0.0, 0.0, 5.0])
+    let moved = camera([0.2, 0.0, 5.0])
+    let t = Temporal.new()
+
+    // The first frame has nothing to accumulate onto.
+    let first = t.plan(cfg, 0, 0, view)
+    assert !first.history_valid && first.reproject == IDENTITY
+    assert first.target == T_HISTORY_A && first.history == T_HISTORY_B && first.jitter == taa_jitter(0)
+    // Planning changes nothing: a frame that is refused plans the same again.
+    assert t.plan(cfg, 0, 0, view).target == T_HISTORY_A
+    t.commit(cfg, 0, 0, view, first)
+    assert t.view_proj() == view
+
+    // The next frame reads what that one wrote and writes the other target.
+    let second = t.plan(cfg, 0, 1, moved)
+    assert second.history_valid && second.history == T_HISTORY_A && second.target == T_HISTORY_B
+    assert second.jitter == taa_jitter(1)
+    assert reprojection(moved, view) is .Some(back) && second.reproject == back
+    t.commit(cfg, 0, 1, moved, second)
+    assert t.view_proj() == moved
+    let third = t.plan(cfg, 0, 2, moved)
+    assert third.history_valid && third.history == T_HISTORY_B && third.target == T_HISTORY_A
+    assert third.reproject == IDENTITY
+
+    // A frame drawn in between without committing, as every other mode's is, breaks the chain.
+    assert !t.plan(cfg, 0, 3, moved).history_valid
+    // So do another scene, a resized drawable and a camera that cannot be inverted.
+    assert !t.plan(cfg, 1, 2, moved).history_valid
+    let wider = config(641, 360, .Taa)
+    let taller = config(640, 361, .Taa)
+    assert !t.plan(wider, 0, 2, moved).history_valid && !t.plan(taller, 0, 2, moved).history_valid
+    assert !t.plan(cfg, 0, 2, [0.0; 16]).history_valid
+    // A camera that cannot be inverted has no history even when it has not moved since the
+    // frame before, which was drawn through it too.
+    let stuck = t
+    let lost = stuck.plan(cfg, 0, 2, [0.0; 16])
+    stuck.commit(cfg, 0, 2, [0.0; 16], lost)
+    assert !stuck.plan(cfg, 0, 3, [0.0; 16]).history_valid && !stuck.plan(cfg, 0, 3, [0.0; 16]).still()
+    // The render scale and the choice between the temporal modes change the scene targets,
+    // not the history: accumulation can carry on.
+    let scaled = config(640, 360, .Taau)
+    assert t.plan(scaled, 0, 2, moved).history_valid
+    assert scaled.set_scale(0.5) && t.plan(scaled, 0, 2, moved).history_valid
+
+    // An invalid frame still alternates targets, so the one after it is valid again.
+    let restart = t.plan(wider, 0, 2, moved)
+    assert restart.target == T_HISTORY_A && restart.history == T_HISTORY_B
+    t.commit(wider, 0, 2, moved, restart)
+    assert t.plan(wider, 0, 3, moved).history_valid && t.plan(wider, 0, 3, moved).history == T_HISTORY_A
+    assert !t.plan(cfg, 0, 3, moved).history_valid
+
+    // A restart forgets the frame before without disturbing the alternation or the jitter.
+    let carried = t.plan(wider, 0, 3, moved)
+    t.restart()
+    let fresh = t.plan(wider, 0, 3, moved)
+    assert !fresh.history_valid && fresh.target == carried.target && fresh.jitter == carried.jitter
+    t.commit(wider, 0, 3, moved, fresh)
+    assert t.plan(wider, 0, 4, moved).history_valid
+}
+
+test "a singular camera cannot seed history for the next valid view" {
+    let cfg = config(640, 360, .Taa)
+    let view = camera([0.0, 0.0, 5.0])
+    let flat = view
+    flat[0] = 0.0
+    let t = Temporal.new()
+    let first = t.plan(cfg, 0, 0, flat)
+    t.commit(cfg, 0, 0, flat, first)
+    let recovered = t.plan(cfg, 0, 1, view)
+    assert !recovered.history_valid && recovered.reproject == IDENTITY
+    assert recovered.target != first.target && recovered.jitter == taa_jitter(1)
+    t.commit(cfg, 0, 1, view, recovered)
+    assert t.plan(cfg, 0, 2, view).still()
+}
+
+test "the frame count wraps from the largest number to zero and history carries across" {
+    assert next_frame(0) == 1 && next_frame(std.u32.MAX - 1) == std.u32.MAX && next_frame(std.u32.MAX) == 0
+    let cfg = config(640, 360, .Taa)
+    let view = camera([0.0, 0.0, 5.0])
+    let t = Temporal.new()
+    let before = t.plan(cfg, 0, std.u32.MAX - 1, view)
+    t.commit(cfg, 0, std.u32.MAX - 1, view, before)
+    let last = t.plan(cfg, 0, std.u32.MAX, view)
+    assert last.history_valid
+    t.commit(cfg, 0, std.u32.MAX, view, last)
+    let wrapped = t.plan(cfg, 0, 0, view)
+    assert wrapped.history_valid && wrapped.history == last.target
+    assert !t.plan(cfg, 0, 1, view).history_valid
+}
+
+test "the jitter cycle advances once per committed frame" {
+    let cfg = config(640, 360, .Taa)
+    let view = camera([0.0, 0.0, 5.0])
+    let t = Temporal.new()
+    for frame in 0u32..40 {
+        let plan = t.plan(cfg, 0, frame, view)
+        assert plan.jitter == taa_jitter(frame)
+        assert plan.history_valid == (frame > 0)
+        t.commit(cfg, 0, frame, view, plan)
+    }
+}
+
+test "the resolve carries the sizes, the jitter, the tuning and the way back to the history" {
+    let taa = Taa {
+        blend: 0.1, blend_moving: 0.2, clip_still: 1.5, clip_moving: 0.9, clip_floor: 0.04, floor_reach: 0.25,
+        thin_keep: 1.5, thin_area: 0.25, thin_floor: 3.0,
+        steady: 30.0, steady_most: 5.0, steady_after: 24, steady_over: 24, depth_tolerance: 0.06, depth_stirred: 0.003,
+        mote_share: 2.0, lobe: 0.75, sample_falloff: 5.0, sharpen: 0.35,
+    }
+    let cfg = config(1500, 900, .Taau)
+    let view = camera([0.0, 0.0, 5.0])
+    let moved = camera([0.0, 0.3, 5.5])
+    let t = Temporal.new()
+    let cmds = [GpuCmd.EndPass; 1]
+    let blocks = Vec.with_capacity<PostParams>(1)
+    blocks.push(PostParams.zeroed())
+    let cmd_len: u64 = 0
+    let post_len: u64 = 0
+    let first = t.plan(cfg, 0, 0, view)
+    assert emit_taa_resolve(cfg, first, view, taa, .None, 1000, false, mut cmds, mut blocks, mut cmd_len, mut post_len)
+    assert cmds[0] == .Post(PostDraw {
+        program: .TaaResolve, dst: T_HISTORY_A, sources: post_sources(T_SCENE, T_SCENE_Z, T_HISTORY_B, T_NONE),
+        params: 0, flags: POST_BLEND_REPLACE,
+    })
+    // The scene is 0.67 of each side of the drawable.
+    assert blocks[0].v[0] == [1005.0, 603.0, 1500.0, 900.0]
+    assert blocks[0].v[1] == [taa_jitter(0)[0], taa_jitter(0)[1], 0.0, 0.1]
+    assert blocks[0].v[2] == [1.5, 0.9, 0.06, 5.0]
+    assert blocks[0].v[3] == [-view[10], view[14], 0.04, 0.2]
+    assert blocks[0].v[4] == [1.0, 0.0, 0.0, 0.0] && blocks[0].v[7] == [0.0, 0.0, 0.0, 1.0]
+    assert blocks[0].v[8] == [0.0; 4] && blocks[0].v[9] == [0.0, 0.0, 5.0, 0.25]
+    // Drawn a third short of the drawable's side, fine detail keeps half the floor in motion.
+    assert blocks[0].v[10][0] > 0.49 && blocks[0].v[10][0] < 0.5 && blocks[0].v[10][1] == 0.25
+    // Nothing in the scene moved; were it to, a kept depth has this little room.
+    assert blocks[0].v[10][2] == 0.0 && blocks[0].v[10][3] == 0.003
+    // A pixel takes twice a mote's cover of the new frame. The history is read with a lobe
+    // half way back to Catmull-Rom's, as fine detail keeps half the floor.
+    assert blocks[0].v[11][0] == 2.0 && blocks[0].v[11][3] == 0.0
+    assert blocks[0].v[11][1] > 0.625 && blocks[0].v[11][1] < 0.63
+    // At rest the floor is as much higher as three times the third the scene is short.
+    assert blocks[0].v[11][2] > 1.98 && blocks[0].v[11][2] < 2.0
+    for lane in 12u64..16 { assert blocks[0].v[lane] == [0.0; 4] }
+    // A scene the size of the drawable misses nothing a pixel thick, and none smaller keeps more than all of it.
+    assert taa.thin_kept(1.0) == 0.0 && taa.thin_kept(0.5) == 0.75 && taa.thin_kept(0.25) == 1.0
+    // The lobe is the tuning's at full size and Catmull-Rom's where fine detail keeps the whole floor.
+    assert taa.history_lobe(1.0) == 0.75 && taa.history_lobe(0.5) == 0.5625 && taa.history_lobe(0.25) == 0.5
+    // The floor at rest is the tuning's at full size, and higher the smaller the scene.
+    assert taa.rest_floor(1.0) == 1.0 && taa.rest_floor(0.5) == 2.5 && taa.rest_floor(0.25) == 3.25
+    let full = config(1500, 900, .Taa)
+    let full_blocks = Vec.with_capacity<PostParams>(1)
+    full_blocks.push(PostParams.zeroed())
+    let full_cmds = [GpuCmd.EndPass; 1]
+    let full_cmd_len: u64 = 0
+    let full_post_len: u64 = 0
+    assert emit_taa_resolve(full, Temporal.new().plan(full, 0, 0, view), view, taa, .None, 0, false, mut full_cmds, mut full_blocks, mut full_cmd_len, mut full_post_len)
+    assert full_blocks[0].v[10] == [0.0, 0.25, 0.0, 0.003]
+    assert full_blocks[0].v[11] == [2.0, 0.75, 1.0, 0.0]
+    assert !emit_taa_resolve(cfg, first, view, taa, .None, 1000, false, mut cmds, mut blocks, mut cmd_len, mut post_len)
+
+    t.commit(cfg, 0, 0, view, first)
+    let second = t.plan(cfg, 0, 1, moved)
+    cmd_len = 0
+    post_len = 0
+    assert emit_taa_resolve(cfg, second, moved, taa, .None, 1000, false, mut cmds, mut blocks, mut cmd_len, mut post_len)
+    assert cmds[0] == .Post(PostDraw {
+        program: .TaaResolve, dst: T_HISTORY_B, sources: post_sources(T_SCENE, T_SCENE_Z, T_HISTORY_A, T_NONE),
+        params: 0, flags: POST_BLEND_REPLACE,
+    })
+    assert blocks[0].v[1] == [taa_jitter(1)[0], taa_jitter(1)[1], 1.0, 0.1]
+    for col in 0u64..4 {
+        for row in 0u64..4 {
+            assert blocks[0].v[4 + col][row] == second.reproject[col * 4 + row]
+        }
+    }
+    assert blocks[0].v[2][3] == taa.sample_falloff * cfg.render_scale() * cfg.render_scale()
+    assert second.reproject != IDENTITY && blocks[0].v[9] == [0.0, 0.0, 5.0, 0.25]
+
+    // A view that has not moved reads its history pixel for pixel, and a frame with air
+    // hands the resolve the march to lay over the scene.
+    t.commit(cfg, 0, 1, moved, second)
+    let third = t.plan(cfg, 0, 2, moved)
+    cmd_len = 0
+    post_len = 0
+    assert third.still() && !second.still() && !first.still()
+    assert emit_taa_resolve(cfg, third, moved, taa, .Some(AIR), 48, false, mut cmds, mut blocks, mut cmd_len, mut post_len)
+    assert cmds[0] == .Post(PostDraw {
+        program: .TaaResolve, dst: T_HISTORY_A, sources: post_sources(T_SCENE, T_SCENE_Z, T_HISTORY_B, T_VOLUME),
+        params: 0, flags: POST_BLEND_REPLACE,
+    })
+    let march = cfg.target(T_VOLUME)
+    assert blocks[0].v[8] == [march.width.to_f32(), march.height.to_f32(), 0.02, 1.0]
+    // Settled for long enough as well, its contrasty pixels take less of each frame. That
+    // comes in over the frames after the wait.
+    assert blocks[0].v[2][3] == taa.sample_falloff
+    assert blocks[0].v[11][2] == taa.rest_floor(cfg.render_scale()) + 0.02 * taa.steady
+    assert blocks[0].v[9] == [1.0, 30.0, 5.0, 0.25]
+    assert taa.steadiness(0) == 0.0 && taa.steadiness(24) == 0.0 && taa.steadiness(36) == 0.5
+    assert taa.steadiness(48) == 1.0 && taa.steadiness(1000) == 1.0
+    cmd_len = 0
+    post_len = 0
+    assert emit_taa_resolve(cfg, third, moved, taa, .Some(AIR), 36, false, mut cmds, mut blocks, mut cmd_len, mut post_len)
+    assert blocks[0].v[9] == [1.0, 15.0, 5.0, 0.25]
+    cmd_len = 0
+    post_len = 0
+    assert emit_taa_resolve(cfg, third, moved, taa, .Some(AIR), 3, false, mut cmds, mut blocks, mut cmd_len, mut post_len)
+    assert blocks[0].v[9] == [1.0, 0.0, 5.0, 0.25] && blocks[0].v[10][2] == 0.0
+    // A frame in which something in the scene moved says so, at rest and in motion.
+    cmd_len = 0
+    post_len = 0
+    assert emit_taa_resolve(cfg, third, moved, taa, .Some(AIR), 0, true, mut cmds, mut blocks, mut cmd_len, mut post_len)
+    assert blocks[0].v[9] == [1.0, 0.0, 5.0, 0.25] && blocks[0].v[10][2] == 1.0 && blocks[0].v[10][3] == 0.003
+    cmd_len = 0
+    post_len = 0
+    assert emit_taa_resolve(cfg, second, moved, taa, .None, 0, true, mut cmds, mut blocks, mut cmd_len, mut post_len)
+    assert blocks[0].v[9] == [0.0, 0.0, 5.0, 0.25]
+    // A coasting camera still reprojects, but a moving object can expose a
+    // background or cast a thin shadow which must have no clip allowance.
+    assert blocks[0].v[10] == [0.0, taa.thin_area, 1.0, taa.depth_stirred]
+    assert blocks[0].v[7] == [second.reproject[12], second.reproject[13], second.reproject[14], second.reproject[15]]
+}

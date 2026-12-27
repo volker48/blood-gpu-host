@@ -1,0 +1,59 @@
+namespace gpu_host
+
+pub const MAX_CONTACT_OCCLUDERS: u64 = 32
+pub const CONTACT_BINS: u64 = 16
+/// Slabs count up from here. Bases below the first slab or above the last fall into those.
+pub const CONTACT_SLAB_BOTTOM: f32 = -0.4
+/// No lower than the height of the band of bases that can shade one fragment (0.65 in the
+/// shaders: from 0.10 below it to 0.55 above), so that the band never spans three slabs.
+pub const CONTACT_SLAB_HEIGHT: f32 = 0.8
+// Narrower occluders are stored this wide, which bounds the `1 / radius^2` the shaders read.
+const CONTACT_MIN_RADIUS: f32 = 0.18
+
+priv fn contact_slab(base_y: f32) -> u64 {
+    let slab = ((base_y - CONTACT_SLAB_BOTTOM) / CONTACT_SLAB_HEIGHT).floor()
+    if !(slab > 0.0) { return 0 }
+    if slab >= (CONTACT_BINS - 1).to_f32() { return CONTACT_BINS - 1 }
+    slab.to_u64()
+}
+
+/// A floor footprint in one contact slot. Half sizes are in [0, 2), with a
+/// zero half-width for a circular foot of radius half_depth. Yaw is within
+/// a quarter turn either way. A negative last lane distinguishes these from
+/// discs at arbitrary heights, freeing the height lane for two 11-bit sizes.
+pub fn floor_contact(x: f32, z: f32, half_width: f32, half_depth: f32, yaw: f32) -> [f32; 4] {
+    let sizes = (half_width * 1024.0).floor() * 2048.0 + (half_depth * 1024.0).floor()
+    [x, sizes, z, yaw.sin() - 2.0]
+}
+
+priv fn base_slab(o: [f32; 4]) -> u64 {
+    contact_slab(if o[3] < 0.0 { 0.0 } else { o[1] })
+}
+
+/// Stores the contact shadow occluders (`[x, base_y, z, radius]` or `floor_contact`), at most
+/// `MAX_CONTACT_OCCLUDERS` of them, grouped by the horizontal slab their base is in so that a
+/// fragment tests only the ones near its own height. Returns false, changing nothing, when
+/// there are too many.
+pub fn SceneUniforms.set_contact_occluders(mut scene: SceneUniforms, occluders: [[f32; 4]]) -> bool {
+    if occluders.len() > MAX_CONTACT_OCCLUDERS { return false }
+    let first: [u32; 17] = [0; 17]
+    for o in occluders {
+        first[base_slab(o) + 1] += 1
+    }
+    for slab in 0..CONTACT_BINS {
+        first[slab + 1] += first[slab]
+    }
+    let next = first
+    for o in occluders {
+        let slab = base_slab(o)
+        let radius = if o[3] > CONTACT_MIN_RADIUS { o[3] } else { CONTACT_MIN_RADIUS }
+        scene.contact_ao[next[slab].to_u64()] = if o[3] < 0.0 { o } else { [o[0], o[1], o[2], 1.0 / (radius * radius)] }
+        next[slab] += 1
+    }
+    for slab in 0..CONTACT_BINS {
+        let above = if slab + 1 < CONTACT_BINS { slab + 1 } else { slab }
+        scene.contact_bins[slab / 4][slab % 4] = first[slab] | (first[above + 1] << 8)
+    }
+    scene.contact_meta = [occluders.len().to_u32(), CONTACT_BINS.to_u32(), 0, 0]
+    true
+}

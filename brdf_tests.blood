@@ -1,0 +1,161 @@
+namespace gpu_host
+
+priv fn brdf_near(a: f32, b: f32, tolerance: f32) -> bool {
+    (a - b).abs() <= tolerance
+}
+
+/// The share of uniform light a specular lobe of reflectance `f0` returns toward a view at
+/// cosine `n_v`, evaluated light by light as the shaders do: distribution times visibility
+/// times Fresnel times `n_l`, over a grid of light directions.
+priv fn lobe_albedo(roughness: f32, f0: f32, n_v: f32) -> f32 {
+    let alpha2 = ggx_alpha2(roughness)
+    let view_x = std.f32.sqrt(1.0 - n_v * n_v)
+    let rings: u32 = 160
+    let spokes: u32 = 320
+    let sum: f32 = 0.0
+    for ring in 0..rings {
+        let theta = (ring.to_f32() + 0.5) / rings.to_f32() * std.f32.HALF_PI
+        let (sin_t, n_l) = std.f32.sin_cos(theta)
+        for spoke in 0..spokes {
+            let (sin_p, cos_p) = std.f32.sin_cos((spoke.to_f32() + 0.5) / spokes.to_f32() * std.f32.TAU)
+            let hx = sin_t * cos_p + view_x
+            let hy = sin_t * sin_p
+            let hz = n_l + n_v
+            let len = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+            let n_h = hz / len
+            let v_h = (view_x * hx + n_v * hz) / len
+            let fresnel = f0 + (1.0 - f0) * schlick_weight(v_h)
+            sum += ggx_distribution(n_h, alpha2) * smith_visibility(n_l, n_v, alpha2) * fresnel * n_l * sin_t
+        }
+    }
+    sum * (std.f32.HALF_PI / rings.to_f32()) * (std.f32.TAU / spokes.to_f32())
+}
+
+test "reference values of the lobe's terms" {
+    assert brdf_near(f0_from_ior(1.5), 0.04, 1.0e-6)
+    assert brdf_near(f0_from_ior(1.33), 0.02006, 1.0e-4)
+    assert ggx_alpha2(0.0) == BRDF_MIN_ALPHA * BRDF_MIN_ALPHA
+    assert brdf_near(ggx_alpha2(0.5), 0.0625, 1.0e-6)
+    // A fully rough lobe spreads evenly: 1 / pi everywhere.
+    assert brdf_near(ggx_distribution(1.0, 1.0), std.f32.INV_PI, 1.0e-6)
+    assert brdf_near(ggx_distribution(0.3, 1.0), std.f32.INV_PI, 1.0e-6)
+    // Head on, with the light behind the eye, nothing is shadowed or masked.
+    assert brdf_near(smith_visibility(1.0, 1.0, 0.04), 0.25, 1.0e-6)
+    assert smith_visibility(0.2, 0.2, 0.25) < 1.0 / (4.0 * 0.2 * 0.2)
+    assert schlick_weight(1.0) == 0.0 && schlick_weight(0.0) == 1.0
+    assert brdf_near(schlick_weight(0.5), 0.03125, 1.0e-6)
+}
+
+test "the GGX distribution's projected area is one" {
+    for roughness in [0.3f32, 0.6, 1.0] {
+        let alpha2 = ggx_alpha2(roughness)
+        let rings: u32 = 4000
+        let sum: f32 = 0.0
+        for ring in 0..rings {
+            let (sin_t, cos_t) = std.f32.sin_cos((ring.to_f32() + 0.5) / rings.to_f32() * std.f32.HALF_PI)
+            sum += ggx_distribution(cos_t, alpha2) * cos_t * sin_t
+        }
+        assert brdf_near(sum * std.f32.TAU * std.f32.HALF_PI / rings.to_f32(), 1.0, 0.01)
+    }
+}
+
+test "the environment table holds the integral at every node" {
+    for i in 0..ENV_BRDF_ROUGHNESS_NODES {
+        for j in 0..ENV_BRDF_VIEW_NODES {
+            let want = env_brdf_integrate(env_brdf_node_roughness(i), env_brdf_node_n_v(j), 2048)
+            let got = env_brdf_lookup(ENV_BRDF_LUT, env_brdf_node_roughness(i), env_brdf_node_n_v(j))
+            // The first view node stands for a cosine a little above the 0 it is read at.
+            let tolerance: f32 = if j == 0 { 0.02 } else { 0.012 }
+            assert brdf_near(got.scale, want.scale, tolerance)
+            assert brdf_near(got.bias, want.bias, tolerance)
+        }
+    }
+}
+
+test "the importance-sampled integral agrees with summing the lobe light by light" {
+    for roughness in [0.35f32, 0.6, 0.9] {
+        for n_v in [0.3f32, 0.7, 1.0] {
+            let e = env_brdf_integrate(roughness, n_v, 4096)
+            assert brdf_near(lobe_albedo(roughness, 1.0, n_v), e.albedo(), 0.015)
+            assert brdf_near(lobe_albedo(roughness, 0.04, n_v), 0.04 * e.scale + e.bias, 0.01)
+        }
+    }
+}
+
+test "a lookup between the nodes stays close to the integral" {
+    for step in 0u32..10 {
+        let roughness = 0.05 + step.to_f32() * 0.1
+        for n_v in [0.07f32, 0.13, 0.27, 0.45, 0.62, 0.85, 0.97] {
+            let want = env_brdf_integrate(roughness, n_v, 2048)
+            let got = env_brdf_lookup(ENV_BRDF_LUT, roughness, n_v)
+            assert brdf_near(got.scale, want.scale, 0.04)
+            assert brdf_near(got.bias, want.bias, 0.04)
+            assert brdf_near(got.albedo(), want.albedo(), 0.03)
+        }
+    }
+}
+
+test "no surface returns more light than it receives" {
+    // The specular lobe with the light that bounces between its microfacets, and under it
+    // a white diffuse layer given what the lobe leaves: all the light at most, to within
+    // the 0.04 the table's interpolation is off by at grazing angles.
+    for step in 0u32..10 {
+        let roughness = 0.05 + step.to_f32() * 0.105
+        for n_v in [0.05f32, 0.15, 0.3, 0.5, 0.75, 1.0] {
+            let exact = env_brdf_integrate(roughness, n_v, 2048)
+            let read = env_brdf_lookup(ENV_BRDF_LUT, roughness, n_v)
+            assert exact.albedo() <= 1.001 && read.albedo() <= 1.001
+            assert read.scale >= 0.0 && read.bias >= 0.0
+            for f0 in [0.02f32, 0.04, 0.17, 0.5, 1.0] {
+                let gain = multiscatter_gain(f0, read.albedo())
+                assert gain >= 1.0 && gain <= 1.0 / read.albedo() + 1.0e-4
+                let specular = (f0 * exact.scale + exact.bias) * gain
+                let taken = specular_albedo(read, f0)
+                assert taken >= 0.0 && taken <= 1.0
+                for metallic in [0.0f32, 1.0] {
+                    let total = specular + (1.0 - taken) * (1.0 - metallic)
+                    assert total <= 1.04
+                }
+            }
+        }
+    }
+}
+
+test "wrapped diffuse light returns what unwrapped light does" {
+    for wrap in [0.0f32, 0.28, 0.6] {
+        let rings: u32 = 2000
+        let sum: f32 = 0.0
+        for ring in 0..rings {
+            let (sin_t, cos_t) = std.f32.sin_cos((ring.to_f32() + 0.5) / rings.to_f32() * std.f32.PI)
+            sum += wrapped_diffuse(cos_t, wrap) * sin_t
+        }
+        assert brdf_near(sum * std.f32.TAU * std.f32.PI / rings.to_f32(), std.f32.PI, 0.01)
+    }
+    assert wrapped_diffuse(-0.5, 0.28) == 0.0
+    assert wrapped_diffuse(-0.1, 0.28) > 0.0
+}
+
+test "the sheen lobe returns no more than the share taken from the layers beneath" {
+    for alpha in [SHEEN_MIN_ALPHA, 0.5, 0.75, 1.0] {
+        for n_v in [0.02f32, 0.1, 0.25, 0.5, 0.75, 1.0] {
+            let view_x = std.f32.sqrt(1.0 - n_v * n_v)
+            let rings: u32 = 120
+            let spokes: u32 = 240
+            let sum: f32 = 0.0
+            for ring in 0..rings {
+                let (sin_t, n_l) = std.f32.sin_cos((ring.to_f32() + 0.5) / rings.to_f32() * std.f32.HALF_PI)
+                for spoke in 0..spokes {
+                    let (sin_p, cos_p) = std.f32.sin_cos((spoke.to_f32() + 0.5) / spokes.to_f32() * std.f32.TAU)
+                    let hx = sin_t * cos_p + view_x
+                    let hy = sin_t * sin_p
+                    let hz = n_l + n_v
+                    let n_h = hz / std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+                    sum += charlie_distribution(n_h, alpha) * sheen_visibility(n_l, n_v) * n_l * sin_t
+                }
+            }
+            let albedo = sum * (std.f32.HALF_PI / rings.to_f32()) * (std.f32.TAU / spokes.to_f32())
+            assert albedo <= sheen_albedo_bound(n_v)
+        }
+    }
+    assert sheen_albedo_bound(0.0) <= 1.0
+}

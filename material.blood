@@ -1,0 +1,378 @@
+/// What every surface is made of. A model's vertices carry one of twenty finishes, and the
+/// instance it is drawn as names a `MaterialSet`: the two pick a row of the table the scene
+/// shaders read from `SceneUniforms.materials`.
+namespace gpu_host
+
+pub const FINISH_GLASS: u32 = 0
+pub const FINISH_ACRYLIC: u32 = 1
+pub const FINISH_LIQUID: u32 = 2
+pub const FINISH_CRYSTAL: u32 = 3
+pub const FINISH_GLOW: u32 = 4
+pub const FINISH_CORK: u32 = 5
+pub const FINISH_WAX: u32 = 6
+pub const FINISH_GOLD: u32 = 7
+pub const FINISH_SILVER: u32 = 8
+pub const FINISH_COPPER: u32 = 9
+pub const FINISH_IRON: u32 = 10
+pub const FINISH_WOOD: u32 = 11
+pub const FINISH_LEATHER: u32 = 12
+pub const FINISH_PAPER: u32 = 13
+pub const FINISH_CLOTH: u32 = 14
+pub const FINISH_STONE: u32 = 15
+pub const FINISH_GLOSS: u32 = 16
+pub const FINISH_MATTE: u32 = 17
+pub const FINISH_PEARL: u32 = 18
+pub const FINISH_MIRROR: u32 = 19
+/// Finishes with a material. Vertices of finish 20 are flames, which have their own shader.
+pub const FINISH_COUNT: u32 = 20
+
+/// What a model's finishes stand for where it is used.
+@repr(u32) @derive(Copy, Eq) pub enum MaterialSet {
+    /// A general-purpose object.
+    Item
+    /// A room's floor, walls and trim.
+    Shell
+    /// Painted wood and metal.
+    Painted
+    /// Wire panels.
+    Wire
+    /// The rug.
+    Rug
+}
+
+pub const MATERIAL_SETS: u32 = 5
+/// Rows of `SceneUniforms.materials`: `set * FINISH_COUNT + finish`.
+pub const MATERIAL_ROWS: u32 = 100
+/// An instance's `flags` hold its material set from this bit up, in `MATERIAL_SET_BITS` bits.
+pub const MATERIAL_SET_SHIFT: u32 = 8
+pub const MATERIAL_SET_BITS: u32 = 4
+/// An instance flag above the set: the boards the instance is built of stand, so a relief
+/// layer's grain runs up its upright faces. Without it the grain lies level along them, as
+/// the boards of a chest or the edge of a shelf do.
+pub const GRAIN_STANDS: u32 = 4096
+
+/// The number of `set`, which orders the table and travels in an instance's flags.
+pub fn MaterialSet.index(set: MaterialSet) -> u32 {
+    match set {
+        .Item => 0,
+        .Shell => 1,
+        .Painted => 2,
+        .Wire => 3,
+        .Rug => 4,
+    }
+}
+
+/// The instance flag bits that name `set`.
+pub fn MaterialSet.flags(set: MaterialSet) -> u32 {
+    set.index() << MATERIAL_SET_SHIFT
+}
+
+/// The table row of `finish` in `set`.
+pub fn material_row(set: MaterialSet, finish: u32) -> u32 {
+    set.index() * FINISH_COUNT + finish
+}
+
+/// What a fragment does besides reflecting light, `Material.detail[3]`.
+pub const EFFECT_NONE: f32 = 0.0
+/// A brew that boils: rings of foam spread across the faces that look up.
+pub const EFFECT_BOIL: f32 = 1.0
+/// Facets that glint as the view moves.
+pub const EFFECT_SPARKLE: f32 = 2.0
+/// Floorboards. Where a surface of the material looks up in the plane a `Floorboards` names,
+/// it is laid board by board from `SURFACE_PLANKS` and traced for parallax. Elsewhere it
+/// takes the relief of its own layer.
+pub const EFFECT_BOARDS: f32 = 3.0
+
+/// "No layer" in `Material.relief[0]`.
+pub const NO_SURFACE_LAYER: f32 = -1.0
+
+/// One row of the material table: six vec4 the shaders read as they are.
+@repr(C) @derive(Copy) pub struct Material {
+    /// Perceptual roughness, metallic share, reflectance of the dielectric share at normal
+    /// incidence, and what the room's reflection is multiplied by.
+    pub surface: [f32; 4]
+    /// Strength and roughness of a clear coat over the surface, strength of a fabric's
+    /// sheen, and how far diffuse light wraps round and shines through the body.
+    pub layers: [f32; 4]
+    /// The `TEX_SURFACE` layer that gives the surface its relief, or `NO_SURFACE_LAYER`, its
+    /// repeats per unit of object space along U and V, and what its slopes are multiplied by.
+    pub relief: [f32; 4]
+    /// How much the layer's tone varies the base colour and the roughness, the strength of
+    /// a second, finer reading of the layer, and an `EFFECT_*`.
+    pub detail: [f32; 4]
+    /// Light the surface gives off by day and by night as a multiple of its base colour, a
+    /// rim of the same at grazing angles, and how far its reflectance turns iridescent. On a
+    /// see-through surface the rim is how brightly its silhouette mirrors the room.
+    pub glow: [f32; 4]
+    /// What the base colour is multiplied by, its saturation with 1 leaving it as painted,
+    /// and the opacity of a see-through surface seen head on and along its edge.
+    pub color: [f32; 4]
+}
+
+pub const MATERIAL_SIZE: u32 = 96
+
+priv fn plain(roughness: f32, metallic: f32, reflectance: f32, env: f32) -> Material {
+    Material {
+        surface: [roughness, metallic, reflectance, env],
+        layers: [0.0; 4],
+        relief: [NO_SURFACE_LAYER, 1.0, 1.0, 0.0],
+        detail: [0.0, 0.0, 0.0, EFFECT_NONE],
+        glow: [0.0; 4],
+        color: [1.0, 1.0, 1.0, 1.0],
+    }
+}
+
+/// `m` with the relief of `layer` at `scale` times the size `SURFACE_TILE` draws it at.
+/// `slope` multiplies its slopes, `fine` is the strength of the finer reading, and `tone`
+/// and `tone_roughness` are how much its tone varies the base colour and the roughness.
+priv fn textured(m: Material, layer: u32, scale: f32, slope: f32, fine: f32, tone: f32, tone_roughness: f32) -> Material {
+    let tile = SURFACE_TILE[layer.to_u64()]
+    let out = m
+    out.relief = [layer.to_f32(), 1.0 / (tile[0] * scale), 1.0 / (tile[1] * scale), slope]
+    out.detail = [tone, tone_roughness, fine, m.detail[3]]
+    out
+}
+
+priv fn coated(m: Material, strength: f32, roughness: f32) -> Material {
+    let out = m
+    out.layers[0] = strength
+    out.layers[1] = roughness
+    out
+}
+
+priv fn glowing(m: Material, day: f32, night: f32, rim: f32) -> Material {
+    let out = m
+    out.glow = [day, night, rim, m.glow[3]]
+    out
+}
+
+/// A dielectric's reflectance at normal incidence where a finish names no index of refraction.
+priv const DIELECTRIC: f32 = 0.04
+
+/// What a finish is on a general-purpose object.
+priv fn item_material(finish: u32) -> Material {
+    match finish {
+        FINISH_GLASS => {
+            let m = glowing(plain(0.04, 0.0, f0_from_ior(1.5), 1.6), 0.03, 0.08, 1.1)
+            m.color = [1.0, 1.0, 0.055, 0.53]
+            m
+        },
+        FINISH_ACRYLIC => {
+            let m = glowing(plain(0.06, 0.0, f0_from_ior(1.49), 1.0), 0.0, 0.0, 0.12)
+            m.color = [0.76, 1.0, 0.018, 0.30]
+            m
+        },
+        FINISH_LIQUID => {
+            let m = glowing(plain(0.18, 0.0, f0_from_ior(1.33), 1.0), 0.34, 1.25, 0.50)
+            m.layers[3] = 0.28
+            m.detail[3] = EFFECT_BOIL
+            m
+        },
+        FINISH_CRYSTAL => {
+            let m = glowing(plain(0.10, 0.0, f0_from_ior(1.8), 1.6), 0.22, 0.30, 0.55)
+            m.layers[3] = 0.42
+            m.detail[3] = EFFECT_SPARKLE
+            m
+        },
+        FINISH_GLOW => glowing(plain(0.60, 0.0, DIELECTRIC, 1.0), 0.85, 1.30, 0.0),
+        FINISH_CORK => textured(plain(0.92, 0.0, DIELECTRIC, 1.0), SURFACE_PAPER, 0.5, 1.0, 0.5, 0.5, 0.2),
+        FINISH_WAX => {
+            let m = glowing(plain(0.45, 0.0, f0_from_ior(1.44), 1.0), 0.07, 0.14, 0.12)
+            m.layers[3] = 0.28
+            m
+        },
+        // Gilt keeps the warm chroma of the metal under a neutral reflected sky.
+        FINISH_GOLD => {
+            let m = glowing(textured(plain(0.28, 1.0, DIELECTRIC, 1.2), SURFACE_METAL, 1.0, 0.16, 0.3, 0.13, 0.2), 0.065, 0.025, 0.0)
+            m.color[1] = 1.26
+            m
+        },
+        FINISH_SILVER => glowing(textured(plain(0.20, 1.0, DIELECTRIC, 1.6), SURFACE_METAL, 1.0, 0.2, 0.3, 0.1, 0.3), 0.06, 0.02, 0.0),
+        FINISH_COPPER => glowing(textured(plain(0.30, 1.0, DIELECTRIC, 1.2), SURFACE_METAL, 1.0, 0.3, 0.3, 0.15, 0.3), 0.065, 0.025, 0.0),
+        FINISH_IRON => textured(plain(0.48, 0.8, DIELECTRIC, 1.3), SURFACE_METAL, 0.6, 0.45, 0.4, 0.2, 0.3),
+        FINISH_WOOD => textured(plain(0.62, 0.0, DIELECTRIC, 1.0), SURFACE_GRAIN, 1.0, 1.18, 0.37, 0.45, 0.38),
+        FINISH_LEATHER => textured(plain(0.55, 0.0, DIELECTRIC, 1.0), SURFACE_LEATHER, 1.0, 0.95, 0.32, 0.5, 0.5),
+        FINISH_PAPER => textured(plain(0.95, 0.0, DIELECTRIC, 1.0), SURFACE_PAPER, 1.0, 0.8, 0.4, 0.4, 0.1),
+        FINISH_CLOTH => {
+            let m = textured(plain(0.95, 0.0, DIELECTRIC, 1.0), SURFACE_WEAVE, 1.0, 0.65, 0.0, 0.32, 0.0)
+            m.layers[2] = 0.26
+            m
+        },
+        FINISH_STONE => {
+            let m = textured(plain(0.94, 0.0, DIELECTRIC, 1.0), SURFACE_STONE, 0.29, 0.65, 0.0, 0.32, 0.1)
+            m.layers[2] = 0.14
+            m
+        },
+        FINISH_GLOSS => coated(plain(0.35, 0.0, DIELECTRIC, 1.1), 0.8, 0.10),
+        FINISH_MATTE => textured(plain(0.75, 0.0, DIELECTRIC, 1.0), SURFACE_PAPER, 0.5, 0.35, 0.0, 0.2, 0.1),
+        FINISH_PEARL => {
+            let m = glowing(coated(plain(0.30, 0.0, DIELECTRIC, 1.0), 0.6, 0.12), 0.05, 0.04, 0.0)
+            m.glow[3] = 1.0
+            m
+        },
+        _ => glowing(plain(0.05, 1.0, DIELECTRIC, 2.0), 0.10, 0.06, 0.0),
+    }
+}
+
+/// The floor, walls and trim of a room: plaster, painted joinery and gilt.
+priv fn shell_material(finish: u32) -> Material {
+    match finish {
+        FINISH_WOOD => {
+            // Waxed boards where the floor is laid with them, and the same timber as trim.
+            let m = coated(textured(plain(0.55, 0.0, DIELECTRIC, 1.0), SURFACE_GRAIN, 1.5, 1.3, 0.3, 0.5, 0.3), 0.6, 0.25)
+            m.detail[3] = EFFECT_BOARDS
+            // The wax and what it mirrors of the room take about a fifth of the boards' own
+            // light, the red of it least: the gain and the saturation bring the floor back
+            // to the brightness and the colour it is painted.
+            m.color[0] = 1.24
+            m.color[1] = 0.96
+            m
+        },
+        FINISH_MATTE => {
+            // One repeat of the plaster is wider than half a wall is high, and the finer
+            // reading, which never repeats with it, carries as much of the relief.
+            let m = textured(plain(0.88, 0.0, DIELECTRIC, 1.0), SURFACE_PLASTER, 1.7, 0.94, 1.0, 0.24, 0.1)
+            // What the plaster's hollows shade, the gain gives back.
+            m.color[0] = 1.04
+            m
+        },
+        FINISH_PAPER => textured(plain(0.90, 0.0, DIELECTRIC, 1.0), SURFACE_PAPER, 1.0, 0.6, 0.3, 0.3, 0.1),
+        // The wainscot and its rails: joinery under eggshell paint, smooth where the wall
+        // above it is trowelled.
+        FINISH_GLOSS => textured(plain(0.55, 0.0, DIELECTRIC, 1.0), SURFACE_GRAIN, 1.1, 0.70, 0.0, 0.07, 0.14),
+        // Gilt paint: bronze powder in a binder, which keeps its colour where there is no
+        // bright thing for it to mirror.
+        FINISH_GOLD => glowing(plain(0.45, 0.4, DIELECTRIC, 1.5), 0.10, 0.03, 0.0),
+        _ => item_material(finish),
+    }
+}
+
+/// Satin paint covers both wooden shelves and their tubular metal
+/// frame. Only the shelves show a grain: a layer is projected along an object's axes, which
+/// lays a grain across every rail of the frame that does not run the way a board would.
+priv fn painted_material(finish: u32) -> Material {
+    match finish {
+        FINISH_GLOSS => textured(plain(0.39, 0.0, 0.08, 1.65), SURFACE_PAPER, 0.48, 0.54, 0.0, 0.12, 0.48),
+        FINISH_MATTE => {
+            let m = textured(plain(0.55, 0.0, DIELECTRIC, 1.0), SURFACE_GRAIN, 2.0, 0.6, 0.4, 0.3, 0.3)
+            // What the grain's hollows shade, the gain gives back.
+            m.color[0] = 1.07
+            m
+        },
+        _ => item_material(finish),
+    }
+}
+
+/// Wire panels: enamelled steel.
+priv fn wire_material(finish: u32) -> Material {
+    match finish {
+        FINISH_GLOSS => plain(0.56, 0.0, DIELECTRIC, 1.0),
+        _ => item_material(finish),
+    }
+}
+
+/// The rug: thick wool, woven coarsely enough to show from across the room.
+priv fn rug_material(finish: u32) -> Material {
+    match finish {
+        FINISH_CLOTH => {
+            let m = textured(plain(1.0, 0.0, DIELECTRIC, 1.0), SURFACE_WEAVE, 4.0, 1.2, 0.5, 0.6, 0.0)
+            // The rug is always seen at a grazing angle. Keep the lit
+            // tips sparse enough for the blue dye to show through.
+            m.layers[2] = 0.12
+            // The sheen lays the lights' own colour over the wool, which greys it: the
+            // saturation keeps the rug the blue it is dyed.
+            m.color[1] = 1.3
+            m
+        },
+        _ => item_material(finish),
+    }
+}
+
+/// `m` as a matte dielectric: as rough as a surface gets, with no metal, clear coat, sheen
+/// or light through its body, nothing of the room mirrored, no iridescence and no facets
+/// that glint. `SpecularTuning.highlights` is false for it. Its relief, the light it gives
+/// off, its colour and its opacity stay.
+pub fn Material.matte(m: Material) -> Material {
+    let out = m
+    out.surface = [1.0, 0.0, DIELECTRIC, 0.0]
+    out.layers = [0.0; 4]
+    out.glow[3] = 0.0
+    if m.detail[3] == EFFECT_SPARKLE { out.detail[3] = EFFECT_NONE }
+    out
+}
+
+/// `m` with its relief laid flat: no slope of its layer bends the surface's normal. The
+/// layer's tone still varies the base colour and the roughness.
+pub fn Material.flat(m: Material) -> Material {
+    let out = m
+    out.relief[3] = 0.0
+    out
+}
+
+/// The material of `finish`, one of the `FINISH_COUNT`, in `set`.
+pub fn material(set: MaterialSet, finish: u32) -> Material {
+    match set {
+        .Item => item_material(finish),
+        .Shell => shell_material(finish),
+        .Painted => painted_material(finish),
+        .Wire => wire_material(finish),
+        .Rug => rug_material(finish),
+    }
+}
+
+priv const MATERIAL_SET_ORDER: [MaterialSet; 5] = [.Item, .Shell, .Painted, .Wire, .Rug]
+
+/// Every row of the table, in `material_row` order.
+pub fn material_table() -> [Material; 100] {
+    let table = [plain(1.0, 0.0, DIELECTRIC, 1.0); 100]
+    for set in MATERIAL_SET_ORDER {
+        for finish in 0..FINISH_COUNT {
+            table[material_row(set, finish).to_u64()] = material(set, finish)
+        }
+    }
+    table
+}
+
+/// How the scene shaders choose what a surface reflects of the room and of its lights.
+@derive(Copy) pub struct SpecularTuning {
+    /// A layer smoother than `sharp_below` mirrors the room cube, one rougher than
+    /// `soft_above` the baked and placed light around it, read along the reflection, and
+    /// one between a mix of the two. The layer is a surface's clear coat where it has one,
+    /// and what lies under a coat mirrors the light around it.
+    pub sharp_below: f32
+    pub soft_above: f32
+    /// What the light around a surface is multiplied by where it stands in for a reflection.
+    pub soft_gain: f32
+    /// The least GGX alpha a light's highlight is drawn with. The key, the moon and the
+    /// candles are a window, a disc and flames, not points: on a mirror their highlights
+    /// keep a size and a brightness that a pixel can hold from frame to frame.
+    pub light_alpha: f32
+    /// A light gives a surface a highlight only where its radiance there exceeds this times
+    /// the GGX alpha squared of the surface's smoothest lobe, and the whole of it from twice
+    /// that. The peak of a lobe falls with the square of its alpha, so what a dim light
+    /// returns from a rough surface is lost in its diffuse light.
+    pub highlight_floor: f32
+    /// A surface without a clear coat whose material is at least this rough has no lobe of
+    /// its own: it mirrors nothing and no light gives it a highlight. A lobe so wide returns
+    /// light much as the diffuse layer does, so that layer takes the lobe's share of a
+    /// hemisphere of light, `env_brdf_lookup`, and the lights are walked once. Plaster,
+    /// paper, cork, stone and cloth are matte; painted and worked surfaces keep their lobes.
+    pub matte_above: f32
+}
+
+pub const SPECULAR: SpecularTuning = SpecularTuning {
+    sharp_below: 0.45, soft_above: 0.80, soft_gain: 1.0, light_alpha: 0.08,
+    highlight_floor: 1.0, matte_above: 0.8,
+}
+
+/// `SceneUniforms.specular`: `[sharp_below, soft_above, soft_gain, light_alpha]`, then
+/// `[highlight_floor, matte_above, 0, 0]`.
+pub fn SpecularTuning.lanes(t: SpecularTuning) -> [[f32; 4]; 2] {
+    [[t.sharp_below, t.soft_above, t.soft_gain, t.light_alpha], [t.highlight_floor, t.matte_above, 0.0, 0.0]]
+}
+
+/// Whether `m` has a lobe that mirrors the room and takes highlights under `t`: a clear
+/// coat, or a surface smoother than `matte_above`.
+pub fn SpecularTuning.highlights(t: SpecularTuning, m: Material) -> bool {
+    m.layers[0] > 0.0 || m.surface[0] < t.matte_above
+}

@@ -1,0 +1,441 @@
+namespace gpu_host
+
+/// A mesh owns one vertex stream and one mesh-local u32 triangle index stream.
+/// Uploading the same ID again replaces its contents.
+@repr(C) @derive(Copy) pub struct MeshDesc {
+    pub id: u32
+    pub vertex_count: u32
+    pub index_count: u32
+}
+
+/// The reflect kinds draw the same layers as `Opaque` and `Flame` through a mirrored
+/// camera, so their front faces wind clockwise. `Mote` draws see-through surfaces that move
+/// on their own, bubbles and drifting specks: they are shaded and blended as `Clear`'s
+/// are, and replace the scene's alpha with their cover negated, which tells a temporal
+/// resolve that the pixel shows something its history cannot hold.
+@repr(u32) @derive(Copy, Eq) pub enum PassKind {
+    Shadow
+    Opaque
+    Clear
+    Flame
+    ReflectOpaque
+    ReflectFlame
+    Mote
+}
+
+/// Keep the colour target's contents. Otherwise the pass clears it to `FrameInfo.clear_color`.
+pub const PASS_LOAD_COLOR: u32 = 1
+/// Keep the depth target's contents. Otherwise the pass clears it to 1.
+pub const PASS_LOAD_DEPTH: u32 = 2
+/// Keep depth after the pass, for a later pass that loads it or a draw that samples it.
+pub const PASS_STORE_DEPTH: u32 = 4
+/// Every pass flag bit.
+pub const PASS_FLAGS: u32 = 7
+
+/// `color`, `resolve` and `depth` are target ids, `T_NONE` when absent. A multisampled colour
+/// target keeps its samples after the pass only when `resolve` is `T_NONE`; a pass that
+/// resolves hands the samples over and leaves the target undefined.
+@repr(C) @derive(Copy, Eq) pub struct PassBegin {
+    pub kind: PassKind
+    pub color: u32
+    pub resolve: u32
+    pub depth: u32
+    pub flags: u32
+}
+
+/// Offsets count elements, starting at zero.
+@repr(C) @derive(Copy, Eq) pub struct Draw {
+    pub mesh: u32
+    pub first_index: u32
+    pub index_count: u32
+    pub first_instance: u32
+    pub instance_count: u32
+}
+
+@repr(u32) @derive(Copy, Eq) pub enum PostProgram {
+    DepthPrep
+    DepthPrepMs
+    Volumetric
+    VolumetricApply
+    TaaResolve
+    DofBlur
+    Luminance
+    BloomDown
+    BloomUp
+    Composite
+    Fxaa
+}
+
+pub const POST_BLEND_REPLACE: u32 = 0
+pub const POST_BLEND_ADD: u32 = 1
+/// `dst.rgb = src.rgb + dst.rgb * src.a`: light added in front of the destination, which
+/// `src.a` dims. The destination keeps its alpha.
+pub const POST_BLEND_OVER: u32 = 2
+pub const POST_BLEND_MASK: u32 = 3
+/// Keep the destination's contents. Otherwise they are undefined before the draw.
+pub const POST_LOAD: u32 = 4
+/// Every post flag bit.
+pub const POST_FLAGS: u32 = 7
+/// "No source" in one byte of `PostDraw.sources`.
+pub const POST_NO_SOURCE: u32 = 0xFF
+
+/// One fullscreen triangle into `dst`, outside any pass. `sources` packs four target ids,
+/// one byte each with source 0 in the low byte, `POST_NO_SOURCE` for an empty slot.
+/// `params` indexes the frame's `PostParams`. `flags` holds a `POST_BLEND_*` and `POST_LOAD`.
+@repr(C) @derive(Copy, Eq) pub struct PostDraw {
+    pub program: PostProgram
+    pub dst: u32
+    pub sources: u32
+    pub params: u32
+    pub flags: u32
+}
+
+/// Packs up to four source target ids. Pass `T_NONE` for an empty slot.
+pub fn post_sources(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (a & 0xFF) | ((b & 0xFF) << 8) | ((c & 0xFF) << 16) | ((d & 0xFF) << 24)
+}
+
+/// The target id in `slot` (0..4) of packed `sources`, or `T_NONE`.
+pub fn post_source(sources: u32, slot: u32) -> u32 {
+    let id = (sources >> (slot * 8)) & 0xFF
+    if id == POST_NO_SOURCE { T_NONE } else { id }
+}
+
+/// Sixteen vec4 a post program reads. Each program's layout is documented beside its shader.
+@repr(C) @align(16) pub struct PostParams {
+    pub v: [[f32; 4]; 16]
+}
+
+pub fn PostParams.zeroed() -> PostParams { PostParams { v: [[0.0; 4]; 16] } }
+
+/// Frame metadata includes the clear colour of passes that
+/// do not load, how many elements of each buffer the frame uses, and the frame's number.
+@repr(C) @derive(Copy) pub struct FrameInfo {
+    pub clear_color: [f32; 4]
+    pub cmd_count: u32
+    pub uniform_count: u32
+    pub instance_count: u32
+    pub post_count: u32
+    pub frame: u32
+}
+
+pub const EMPTY_FRAME_INFO: FrameInfo = FrameInfo {
+    clear_color: [0.0; 4], cmd_count: 0, uniform_count: 0, instance_count: 0, post_count: 0, frame: 0,
+}
+
+/// C tag followed by a union. SetUniforms selects a snapshot by element index. SetShading
+/// names the `SHADE_*` features the fragments of the draws after it in the pass are shaded
+/// with; a pass begins with `SHADE_DEFAULT`.
+@repr(C, u32) @derive(Copy, Eq) pub enum GpuCmd {
+    BeginPass(PassBegin)
+    SetUniforms(u32)
+    DrawIndexedInstanced(Draw)
+    EndPass
+    Post(PostDraw)
+    SetShading(u32)
+}
+
+@export("gpu_command_size") pub fn command_size() -> u32 { std.mem.size_of<GpuCmd>().to_u32() }
+@export("gpu_post_params_size") pub fn post_params_size() -> u32 { std.mem.size_of<PostParams>().to_u32() }
+
+pub fn PassBegin.shadow() -> PassBegin {
+    PassBegin { kind: .Shadow, color: T_NONE, resolve: T_NONE, depth: T_SHADOW, flags: PASS_STORE_DEPTH }
+}
+
+/// A scene pass into the configuration's colour and depth targets. The `first` one clears
+/// both; later ones load. Every one keeps colour samples and depth for what follows it, and
+/// the last must be replaced by its `closing()` form.
+pub fn RenderConfig.scene_pass(cfg: RenderConfig, kind: PassKind, first: bool) -> PassBegin {
+    let load = if first { 0 } else { PASS_LOAD_COLOR | PASS_LOAD_DEPTH }
+    PassBegin { kind, color: cfg.scene_color(), resolve: T_NONE, depth: T_DEPTH, flags: load | PASS_STORE_DEPTH }
+}
+
+/// The form of the frame's last scene pass: it resolves into `T_SCENE` when multisampled.
+/// It keeps depth, which the depth prep draw reads.
+pub fn RenderConfig.closing(cfg: RenderConfig, begin: PassBegin) -> PassBegin {
+    PassBegin {
+        kind: begin.kind, color: begin.color, resolve: cfg.scene_resolve(), depth: begin.depth,
+        flags: begin.flags,
+    }
+}
+
+/// FXAA 3.11 tuning. `subpix` is how much sub-pixel aliasing is removed (0 none, 1 all, at
+/// the cost of softness), `edge_threshold` the least local contrast, as a share of the
+/// brightest neighbour, that counts as an edge, and `edge_threshold_min` the contrast below
+/// which dark areas are left alone.
+@derive(Copy) pub struct Fxaa {
+    pub subpix: f32
+    pub edge_threshold: f32
+    pub edge_threshold_min: f32
+}
+
+/// Temporal anti-aliasing tuning.
+pub struct Taa {
+    /// The share of a pixel a new frame supplies once it has history, where nothing moves.
+    pub blend: f32
+    /// The same where the view moves a pixel or more a frame. A larger share keeps a moving
+    /// image sharp, which resampling its history softens.
+    pub blend_moving: f32
+    /// Half the width of the box history is clipped to, in standard deviations of the
+    /// pixel's neighbourhood, where nothing moves.
+    pub clip_still: f32
+    /// The same where the view moves a pixel or more a frame, or the history is of a
+    /// surface at another depth: a tighter box, which trades flicker for ghosting.
+    pub clip_moving: f32
+    /// Added to the half-width of the box where nothing moves, in the resolve's compressed
+    /// colour. It keeps what is thinner than a pixel, which most frames' samples miss.
+    pub clip_floor: f32
+    /// The motion, in output pixels a frame, at which nothing is left of `clip_floor`,
+    /// above 0. Kept for longer, it lets an edge's colour trail across a surface that a slow
+    /// view uncovers.
+    pub floor_reach: f32
+    /// How much of `clip_floor` detail finer than a pixel's neighbourhood keeps where the
+    /// view moves, for each part of the drawable's side the scene is drawn short of it: a
+    /// frame's samples miss that much of a line one output pixel thick, and a box from them
+    /// alone would clip the line out of the history there. 0 for none.
+    pub thin_keep: f32
+    /// How far the history's average over the neighbourhood may lie outside the box while
+    /// its detail keeps that, as a share of what the detail keeps. An edge's colour trailing
+    /// across a surface moves the average and a thin line hardly does.
+    pub thin_area: f32
+    /// How many times `clip_floor` the floor gains at rest for each part of the drawable's
+    /// side the scene is drawn short of it. The rows of such a scene lie further apart than
+    /// a line one output pixel thick is wide, so that share of the frames miss the line
+    /// altogether at a pixel and clip its history to the floor. 0 for none.
+    pub thin_floor: f32
+    /// How much a deviation of 1 in the luma of a pixel's neighbourhood, in the resolve's
+    /// compressed colour, adds to what divides `blend` in a settled frame. Each frame
+    /// samples a pixel somewhere else, so an edge or a glint swings by its contrast times
+    /// the share a frame supplies. 0 for none.
+    pub steady: f32
+    /// The most that divisor reaches, 1 or more: it bounds how long a contrasty pixel takes
+    /// to follow a change.
+    pub steady_most: f32
+    /// Settled frames that pass before `steady` begins to apply, so that the frames after a
+    /// change converge at the full `blend`.
+    pub steady_after: u32
+    /// Settled frames over which `steady` then comes in, 1 or more.
+    pub steady_over: u32
+    /// How much nearer than the surface now seen, as a share of its depth, history must be
+    /// to count as something that hid it, where the view moves.
+    pub depth_tolerance: f32
+    /// How far, as a share of its depth, the depth a pixel kept may lie outside the range
+    /// of depths around the pixel and still be of what is seen there when an object
+    /// moved. The comparison is in the previous camera's view space.
+    pub depth_stirred: f32
+    /// How much of a pixel a new frame supplies for each part of it that a mote covers, up
+    /// to all of it. A mote moves over a surface that stays where it was, so nothing says
+    /// where it was a frame ago, and accumulated like the surface it would fade to a streak.
+    pub mote_share: f32
+    /// How deep the negative lobes are of the cubic that the history is read with where the
+    /// view moves, in a scene the size of the drawable: 0.5 is Catmull-Rom's. A frame in
+    /// motion reads its history between pixels, which softens it a little every time, and
+    /// a deeper lobe gives back what that takes.
+    pub lobe: f32
+    /// How fast a sample's weight falls with its squared distance, in output pixels, from
+    /// the centre of the pixel it contributes to. In motion the distance is in
+    /// scene pixels so consecutive upsampling phases see the same footprint.
+    pub sample_falloff: f32
+    /// How much the composite sharpens the accumulated image, 0 for none.
+    pub sharpen: f32
+}
+
+/// The share of `clip_floor` that detail finer than a pixel's neighbourhood keeps where the
+/// view moves, 0 to 1, in a scene drawn at `scale` of each side of the drawable.
+pub fn Taa.thin_kept(taa: Taa, scale: f32) -> f32 {
+    let kept = taa.thin_keep * (1.0 - scale)
+    if kept < 0.0 { 0.0 } else if kept < 1.0 { kept } else { 1.0 }
+}
+
+/// What `clip_floor` is multiplied by at rest, 1 or more, in a scene drawn at `scale` of
+/// each side of the drawable.
+pub fn Taa.rest_floor(taa: Taa, scale: f32) -> f32 {
+    if scale < 1.0 { 1.0 + taa.thin_floor * (1.0 - scale) } else { 1.0 }
+}
+
+/// How deep the lobes of the cubic are that the history is read with where the view moves,
+/// in a scene drawn at `scale` of each side of the drawable. What `thin_kept` keeps there
+/// is detail a deeper lobe would sharpen twice, so `lobe` goes back to Catmull-Rom's 0.5 by
+/// as much.
+pub fn Taa.history_lobe(taa: Taa, scale: f32) -> f32 {
+    0.5 + (taa.lobe - 0.5) * (1.0 - taa.thin_kept(scale))
+}
+
+/// How much of `steady` applies, 0 to 1, once `settled` frames in a row have changed nothing.
+pub fn Taa.steadiness(taa: Taa, settled: u32) -> f32 {
+    if settled <= taa.steady_after { return 0.0 }
+    let past = (settled - taa.steady_after).to_f32() / taa.steady_over.to_f32()
+    if past < 1.0 { past } else { 1.0 }
+}
+
+/// The most post draws a frame holds in any mode: depth prep, the volumetric march and its
+/// upsample, the bloom chain, the luminance meter, depth of field, the composite and
+/// FXAA. A temporal frame has a resolve in place of the upsample and no FXAA.
+pub const MAX_POST_DRAWS: u32 = BLOOM_DRAWS + DOF_DRAWS + 6
+
+/// Whether caller-owned storage holds `draws` more post draws and their parameters. An
+/// emitter of several draws asks before its first, so that it writes all of them or none.
+pub fn post_room(draws: u64, out_cmds: [GpuCmd], out_post: [PostParams], cmd_len: u64, post_len: u64) -> bool {
+    cmd_len + draws <= out_cmds.len() && post_len + draws <= out_post.len()
+}
+
+/// Appends one post draw and its parameters to caller-owned storage. Returns false,
+/// writing nothing, when either is full.
+pub fn emit_post(
+    program: PostProgram
+    dst: u32
+    sources: u32
+    flags: u32
+    params: PostParams
+    mut out_cmds: [GpuCmd]
+    mut out_post: [PostParams]
+    mut cmd_len: u64
+    mut post_len: u64
+) -> bool {
+    if !post_room(1, out_cmds, out_post, cmd_len, post_len) { return false }
+    out_post[post_len] = params.clone()
+    out_cmds[cmd_len] = .Post(PostDraw { program, dst, sources, params: post_len.to_u32(), flags })
+    cmd_len += 1
+    post_len += 1
+    true
+}
+
+/// Appends the draw that turns the scene's depth target into view-space depth in
+/// `T_SCENE_Z`, reading sample 0 when the scene is multisampled. `projection` is the
+/// column-major perspective matrix the scene was drawn with, whose clip w is the view
+/// depth. Returns false when storage is full.
+pub fn emit_depth_prep(
+    cfg: RenderConfig
+    projection: [f32; 16]
+    mut out_cmds: [GpuCmd]
+    mut out_post: [PostParams]
+    mut cmd_len: u64
+    mut post_len: u64
+) -> bool {
+    let params = PostParams.zeroed()
+    // Depth is (m10 * z + m14) / -z for view-space z, so the view depth -z is m14 / (depth + m10).
+    params.v[0] = [projection[14], projection[10], 0.0, 0.0]
+    let program = if cfg.scene_samples() > 1 { PostProgram.DepthPrepMs } else { PostProgram.DepthPrep }
+    let sources = post_sources(T_DEPTH, T_NONE, T_NONE, T_NONE)
+    emit_post(program, T_SCENE_Z, sources, POST_BLEND_REPLACE, params, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+}
+
+/// Appends the resolve of a temporal frame: it accumulates `T_SCENE`, drawn through
+/// `projection` jittered by `frame.jitter`, onto `frame.history` and writes `frame.target`
+/// at the drawable's size, with the scene's nearest view depth in alpha. It reads what the
+/// scene's passes left in `T_SCENE`'s alpha: 1 from the boiling surface, 0 from other solids, their cover from
+/// see-through ones, 2 from a flame and its cover negated from a mote. With `air` it
+/// lays `T_VOLUME`, which `emit_volumetric` must have written this frame, over the scene as
+/// it reads it, so the frame needs no `emit_volumetric_apply`. `settled` counts the frames
+/// before this one, back from it without a gap, in which the view was at rest and nothing
+/// but flames changed in the scene or its light, and is 0 for a frame in which something
+/// else does: `taa.steady` applies by `taa.steadiness(settled)` when this frame's view is at
+/// rest too. `stirred` says that something which hides or shades what is behind it has
+/// moved in the scene since the frame before: the resolve then drops the history of what
+/// it uncovers, and holds the rest of the frame to the box alone, with no `clip_floor`.
+/// Returns false when storage is full.
+pub fn emit_taa_resolve(
+    cfg: RenderConfig
+    frame: TemporalFrame
+    projection: [f32; 16]
+    taa: Taa
+    air: Option<Volumetrics>
+    settled: u32
+    stirred: bool
+    mut out_cmds: [GpuCmd]
+    mut out_post: [PostParams]
+    mut cmd_len: u64
+    mut post_len: u64
+) -> bool {
+    let scene = cfg.target(T_SCENE)
+    let output = cfg.target(frame.target)
+    let params = PostParams.zeroed()
+    params.v[0] = [scene.width.to_f32(), scene.height.to_f32(), output.width.to_f32(), output.height.to_f32()]
+    params.v[1] = [frame.jitter[0], frame.jitter[1], if frame.history_valid { 1.0 } else { 0.0 }, taa.blend]
+    // Reprojection cannot reconstruct the missing phases of a moving frame
+    // from one output pixel. Filter at scene resolution until the view rests.
+    let still = frame.still()
+    let scale = if frame.history_valid && !still { cfg.render_scale() } else { 1.0 }
+    params.v[2] = [taa.clip_still, taa.clip_moving, taa.depth_tolerance, taa.sample_falloff * scale * scale]
+    // Clip z of a point at view depth d is -m10 * d + m14, and its clip w is d.
+    params.v[3] = [-projection[10], projection[14], taa.clip_floor, taa.blend_moving]
+    for col in 0u64..4 {
+        let at = col * 4
+        params.v[4 + col] = [frame.reproject[at], frame.reproject[at + 1], frame.reproject[at + 2], frame.reproject[at + 3]]
+    }
+    let volume = if air is .Some(vol) {
+        let march = cfg.target(T_VOLUME)
+        params.v[8] = [march.width.to_f32(), march.height.to_f32(), vol.depth_tolerance, 1.0]
+        T_VOLUME
+    } else {
+        T_NONE
+    }
+    // A view at rest reprojects every pixel onto itself, and the resolve can read its
+    // history without filtering it.
+    let steady = if still { taa.steady * taa.steadiness(settled) } else { 0.0 }
+    params.v[9] = [if still { 1.0 } else { 0.0 }, steady, taa.steady_most, taa.floor_reach]
+    // An old shadow is also fine detail. Never restore its contrast while
+    // the caster is in motion, however slowly the camera coasts.
+    let kept = if stirred { 0.0 } else { taa.thin_kept(cfg.render_scale()) }
+    params.v[10] = [kept, taa.thin_area, if stirred { 1.0 } else { 0.0 }, taa.depth_stirred]
+    // A settled glint can disappear from all nine taps for one jitter phase.
+    let floor = taa.rest_floor(cfg.render_scale()) + 0.02 * steady
+    params.v[11] = [taa.mote_share, taa.history_lobe(cfg.render_scale()), floor, 0.0]
+    let sources = post_sources(T_SCENE, T_SCENE_Z, frame.history, volume)
+    emit_post(.TaaResolve, frame.target, sources, POST_BLEND_REPLACE, params, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+}
+
+/// Commands, uniform snapshots and post parameters have separate contiguous storage so a
+/// draw never pays for an inline block. All allocations survive reset.
+pub struct CommandBuffer {
+    priv stream: Vec<GpuCmd>
+    priv blocks: Vec<SceneUniforms>
+    priv post_blocks: Vec<PostParams>
+}
+
+pub fn CommandBuffer.new() -> CommandBuffer {
+    CommandBuffer { stream: [], blocks: [], post_blocks: [] }
+}
+
+pub fn CommandBuffer.with_capacity(commands: u64, uniforms: u64, posts: u64) -> CommandBuffer {
+    CommandBuffer {
+        stream: Vec.with_capacity(commands), blocks: Vec.with_capacity(uniforms),
+        post_blocks: Vec.with_capacity(posts),
+    }
+}
+
+pub fn CommandBuffer.reset(mut b: CommandBuffer) {
+    b.stream.clear()
+    b.blocks.clear()
+    b.post_blocks.clear()
+}
+
+pub fn CommandBuffer.commands(b: CommandBuffer) -> [GpuCmd] { b.stream.view_of() }
+pub fn CommandBuffer.uniforms(b: CommandBuffer) -> [SceneUniforms] { b.blocks.view_of() }
+pub fn CommandBuffer.post_params(b: CommandBuffer) -> [PostParams] { b.post_blocks.view_of() }
+
+pub fn CommandBuffer.begin_pass(mut b: CommandBuffer, begin: PassBegin) {
+    b.stream.push(.BeginPass(begin))
+}
+
+pub fn CommandBuffer.set_uniforms(mut b: CommandBuffer, scene: SceneUniforms) {
+    b.stream.push(.SetUniforms(b.blocks.len().to_u32()))
+    b.blocks.push(scene.clone())
+}
+
+pub fn CommandBuffer.set_shading(mut b: CommandBuffer, features: u32) {
+    b.stream.push(.SetShading(features))
+}
+
+pub fn CommandBuffer.draw_indexed_instanced(mut b: CommandBuffer, draw: Draw) {
+    b.stream.push(.DrawIndexedInstanced(draw))
+}
+
+pub fn CommandBuffer.end_pass(mut b: CommandBuffer) {
+    b.stream.push(.EndPass)
+}
+
+pub fn CommandBuffer.post(mut b: CommandBuffer, program: PostProgram, dst: u32, sources: u32, flags: u32, params: PostParams) {
+    b.stream.push(.Post(PostDraw { program, dst, sources, params: b.post_blocks.len().to_u32(), flags }))
+    b.post_blocks.push(params.clone())
+}

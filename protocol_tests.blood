@@ -1,0 +1,620 @@
+namespace gpu_host
+
+priv fn hdr(width: u32, height: u32) -> TargetDesc {
+    TargetDesc { width, height, format: .Rgba16Float, samples: 1 }
+}
+
+test "target table for 4x MSAA" {
+    assert TARGET_COUNT == 22
+    let cfg = config(2360, 1640, .Msaa4)
+    assert cfg.aa() == .Msaa4 && cfg.render_scale() == 1.0
+    assert cfg.target(T_OUTPUT) == TargetDesc { width: 2360, height: 1640, format: .Output, samples: 1 }
+    assert cfg.target(T_SHADOW) == TargetDesc { width: 1024, height: 1024, format: .Depth32Float, samples: 1 }
+    assert cfg.target(T_SCENE_MS) == TargetDesc { width: 2360, height: 1640, format: .Rgba16Float, samples: 4 }
+    assert cfg.target(T_SCENE) == hdr(2360, 1640)
+    assert cfg.target(T_DEPTH) == TargetDesc { width: 2360, height: 1640, format: .Depth32Float, samples: 4 }
+    // View depth has one sample whatever the scene has.
+    assert cfg.target(T_SCENE_Z) == TargetDesc { width: 2360, height: 1640, format: .R16Float, samples: 1 }
+    assert cfg.target(T_VOLUME) == hdr(1180, 820)
+    assert cfg.target(T_BLOOM_0) == hdr(1180, 820)
+    assert cfg.target(T_BLOOM_0 + 1) == hdr(590, 410)
+    assert cfg.target(T_BLOOM_0 + 2) == hdr(295, 205)
+    assert cfg.target(T_BLOOM_0 + 3) == hdr(147, 102)
+    assert cfg.target(T_BLOOM_0 + 4) == hdr(73, 51)
+    assert cfg.target(T_BLOOM_0 + 5) == hdr(36, 25)
+    // The adapted luminance is one texel, written to one target while the other is read.
+    assert cfg.target(T_LUM_A) == TargetDesc { width: 1, height: 1, format: .R32Float, samples: 1 }
+    assert cfg.target(T_LUM_B) == cfg.target(T_LUM_A)
+    // Depth of field works at half the drawable's size, in two targets it goes between.
+    assert cfg.target(T_DOF_A) == hdr(1180, 820) && cfg.target(T_DOF_B) == hdr(1180, 820)
+    assert cfg.scene_color() == T_SCENE_MS && cfg.scene_resolve() == T_SCENE && cfg.scene_samples() == 4
+    // Slots later stages fill stay unused, and so do ids past the table.
+    for id in [T_HISTORY_A, T_HISTORY_B, T_LDR, TARGET_COUNT, T_NONE] {
+        assert cfg.target(id).width == 0
+    }
+    let targets = cfg.targets().slots
+    assert targets.len() == TARGET_COUNT.to_u64()
+    for id in 0..TARGET_COUNT {
+        assert targets[id.to_u64()] == cfg.target(id)
+    }
+}
+
+test "target table without anti-aliasing has no multisampled slot" {
+    let cfg = config(1280, 720, .None)
+    assert cfg.target(T_SCENE_MS).width == 0
+    assert cfg.target(T_SCENE) == hdr(1280, 720)
+    assert cfg.target(T_DEPTH) == TargetDesc { width: 1280, height: 720, format: .Depth32Float, samples: 1 }
+    assert cfg.target(T_SCENE_Z) == TargetDesc { width: 1280, height: 720, format: .R16Float, samples: 1 }
+    assert cfg.target(T_BLOOM_0) == hdr(640, 360)
+    assert cfg.target(T_LDR).width == 0
+    assert cfg.scene_color() == T_SCENE && cfg.scene_resolve() == T_NONE && cfg.scene_samples() == 1
+}
+
+test "FXAA renders like no anti-aliasing and adds an encoded target the size of the drawable" {
+    let cfg = config(1280, 720, .Fxaa)
+    let plain = config(1280, 720, .None)
+    assert cfg.target(T_LDR) == TargetDesc { width: 1280, height: 720, format: .Rgba8Unorm, samples: 1 }
+    for id in 0..TARGET_COUNT {
+        assert id == T_LDR || cfg.target(id) == plain.target(id)
+    }
+    assert cfg.scene_color() == T_SCENE && cfg.scene_resolve() == T_NONE && cfg.scene_samples() == 1
+}
+
+test "bloom targets round odd sizes down and never reach zero" {
+    let odd = config(1601, 999, .Msaa4)
+    assert odd.target(T_BLOOM_0) == hdr(800, 499)
+    assert odd.target(T_BLOOM_0 + 1) == hdr(400, 249)
+    assert odd.target(T_BLOOM_0 + 2) == hdr(200, 124)
+    assert odd.target(T_BLOOM_0 + 3) == hdr(100, 62)
+    let strip = config(5, 300, .None)
+    assert strip.target(T_BLOOM_0) == hdr(2, 150)
+    assert strip.target(T_BLOOM_0 + 1) == hdr(1, 75)
+    assert strip.target(T_BLOOM_0 + 3) == hdr(1, 18)
+    assert strip.target(T_BLOOM_0 + 5) == hdr(1, 4)
+    let dot = config(1, 1, .Msaa4)
+    assert dot.target(T_SCENE_MS) == TargetDesc { width: 1, height: 1, format: .Rgba16Float, samples: 4 }
+    for level in 0..BLOOM_LEVELS {
+        assert dot.target(T_BLOOM_0 + level) == hdr(1, 1)
+    }
+}
+
+test "a configuration has no targets until it has a drawable and the device's capabilities" {
+    let cfg = RenderConfig.new()
+    assert !cfg.has_drawable() && !cfg.ready()
+    for id in 0..TARGET_COUNT {
+        assert cfg.target(id).width == 0
+    }
+    assert !cfg.set_drawable(0, 720) && !cfg.set_drawable(1280, 0)
+    assert !cfg.set_drawable(MAX_DRAWABLE + 1, 720) && !cfg.set_drawable(1280, MAX_DRAWABLE + 1)
+    assert !cfg.has_drawable()
+    assert cfg.set_drawable(MAX_DRAWABLE, 1) && cfg.has_drawable() && !cfg.ready()
+    assert cfg.target(T_OUTPUT).width == 0
+    assert cfg.set_caps(0) && cfg.ready() && cfg.target(T_OUTPUT).width == MAX_DRAWABLE
+    // A refused size leaves the last accepted one in place.
+    assert !cfg.set_drawable(0, 0) && cfg.target(T_OUTPUT).height == 1
+
+    let caps_first = RenderConfig.new()
+    assert caps_first.set_caps(CAP_MSAA4) && !caps_first.ready()
+    assert caps_first.set_drawable(640, 360) && caps_first.ready()
+}
+
+test "every device starts in TAA, and only 4x MSAA needs a capability" {
+    let cfg = RenderConfig.new()
+    assert cfg.set_drawable(640, 360)
+    assert cfg.aa() == .None && cfg.target(T_SCENE).width == 0
+    // A device without 4x multisampling renders every mode but that one.
+    assert cfg.set_caps(0) && cfg.aa() == .Taa && cfg.render_scale() == 1.0
+    for mode in [AaMode.None, AaMode.Fxaa, AaMode.Taau, AaMode.Taa] {
+        assert cfg.allows(mode) && cfg.set_aa(mode) && cfg.aa() == mode
+    }
+    assert !cfg.allows(.Msaa4) && !cfg.set_aa(.Msaa4) && cfg.aa() == .Taa
+    assert cfg.target(T_SCENE_MS).width == 0
+    assert cfg.set_caps(CAP_MSAA4) && cfg.aa() == .Taa
+    assert cfg.set_aa(.Msaa4) && cfg.aa() == .Msaa4 && cfg.target(T_SCENE_MS).samples == 4
+    // Telling the capabilities again starts over from the default mode.
+    assert cfg.set_caps(CAP_MSAA4) && cfg.aa() == .Taa && cfg.target(T_SCENE_MS).width == 0
+    // Bits that name no capability are refused and change nothing.
+    assert cfg.set_aa(.Fxaa)
+    assert !cfg.set_caps(CAPS + 1) && !cfg.set_caps(std.u32.MAX) && cfg.aa() == .Fxaa
+}
+
+test "mode numbers parse, and each mode starts at its full render scale" {
+    assert AaMode.from_u32(0) is .Some(.None) && AaMode.from_u32(1) is .Some(.Fxaa)
+    assert AaMode.from_u32(2) is .Some(.Msaa4) && AaMode.from_u32(3) is .Some(.Taa)
+    assert AaMode.from_u32(4) is .Some(.Taau)
+    assert AaMode.from_u32(5) is .None && AaMode.from_u32(std.u32.MAX) is .None
+    assert TAAU_SCALE == 0.67 && MIN_RENDER_SCALE == 0.5
+    let cfg = config(640, 360, .Taau)
+    assert cfg.render_scale() == 0.67
+    for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4, AaMode.Taa] {
+        assert cfg.set_aa(mode) && cfg.render_scale() == 1.0
+        assert mode.temporal() == (mode == .Taa)
+    }
+    assert AaMode.Taau.temporal()
+}
+
+test "render scale stays within what the mode can rebuild" {
+    let cfg = config(1000, 600, .Taa)
+    assert cfg.set_scale(0.75) && cfg.render_scale() == 0.75
+    assert cfg.set_scale(0.5) && cfg.set_scale(1.0)
+    assert !cfg.set_scale(0.49) && !cfg.set_scale(1.01) && !cfg.set_scale(0.0) && !cfg.set_scale(-1.0)
+    assert !cfg.set_scale(std.f32.NAN) && cfg.render_scale() == 1.0
+    assert cfg.set_aa(.Taau) && cfg.render_scale() == 0.67
+    assert !cfg.set_scale(0.75) && cfg.set_scale(0.5) && cfg.set_scale(0.67)
+    // Selecting a mode again returns it to its full scale.
+    assert cfg.set_scale(0.5) && cfg.set_aa(.Taau) && cfg.render_scale() == 0.67
+    // Modes that cannot accumulate render every pixel of the drawable.
+    for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4] {
+        assert cfg.set_aa(mode)
+        assert !cfg.set_scale(0.75) && cfg.set_scale(1.0) && cfg.render_scale() == 1.0
+    }
+}
+
+test "temporal modes draw the scene at the render scale and keep history at the drawable's size" {
+    let full = config(2360, 1640, .Taa)
+    let plain = config(2360, 1640, .None)
+    for id in 0..TARGET_COUNT {
+        if id == T_HISTORY_A || id == T_HISTORY_B {
+            assert full.target(id) == hdr(2360, 1640) && plain.target(id).width == 0
+        } else {
+            assert full.target(id) == plain.target(id)
+        }
+    }
+    assert full.scene_color() == T_SCENE && full.scene_resolve() == T_NONE && full.scene_samples() == 1
+
+    let up = config(2360, 1640, .Taau)
+    assert up.target(T_SCENE) == hdr(1581, 1099)
+    assert up.target(T_DEPTH) == TargetDesc { width: 1581, height: 1099, format: .Depth32Float, samples: 1 }
+    assert up.target(T_SCENE_Z) == TargetDesc { width: 1581, height: 1099, format: .R16Float, samples: 1 }
+    assert up.target(T_SCENE_MS).width == 0 && up.target(T_LDR).width == 0
+    // Everything from the resolve on is the size of the drawable.
+    assert up.target(T_HISTORY_A) == hdr(2360, 1640) && up.target(T_HISTORY_B) == hdr(2360, 1640)
+    assert up.target(T_OUTPUT).width == 2360 && up.target(T_BLOOM_0) == hdr(1180, 820)
+    assert up.target(T_SHADOW).width == 1024
+
+    // Lowering the scale changes the scene targets and nothing else.
+    let low = up
+    assert low.set_scale(0.5)
+    assert low.target(T_SCENE) == hdr(1180, 820) && low.target(T_SCENE_Z).width == 1180
+    for id in 0..TARGET_COUNT {
+        let scaled = id == T_SCENE || id == T_DEPTH || id == T_SCENE_Z || id == T_VOLUME || id == T_REFLECT || id == T_REFLECT_DEPTH
+        assert scaled || low.target(id) == up.target(id)
+    }
+    let dot = config(1, 1, .Taau)
+    assert dot.target(T_SCENE) == hdr(1, 1) && dot.target(T_HISTORY_A) == hdr(1, 1)
+}
+
+test "static texture descriptors" {
+    assert std.mem.size_of<TextureDesc>() == 24 && std.mem.size_of<TargetDesc>() == 16
+    assert TEX_ENVIRONMENT == 7 && TEXTURE_COUNT == 8
+    assert SURFACE_TEXTURE == TextureDesc {
+        kind: .Tex2DArray, format: .Rgba8Unorm, width: 256, height: 256, depth_or_layers: 9, mip_levels: 9,
+    }
+    assert GI_DYN_TEXTURE == TextureDesc {
+        kind: .Tex3D, format: .Rgba16Float, width: 5, height: 4, depth_or_layers: 2, mip_levels: 1,
+    }
+    assert NO_TEXTURE.width == 0
+}
+
+test "scene passes clear first, load after, keep depth, and only the closing one resolves" {
+    let cfg = config(640, 360, .Msaa4)
+    let first = cfg.scene_pass(.Opaque, true)
+    assert first == PassBegin { kind: .Opaque, color: T_SCENE_MS, resolve: T_NONE, depth: T_DEPTH, flags: PASS_STORE_DEPTH }
+    let later = cfg.scene_pass(.Clear, false)
+    assert later.flags == PASS_LOAD_COLOR | PASS_LOAD_DEPTH | PASS_STORE_DEPTH && later.resolve == T_NONE
+    assert cfg.closing(later) == PassBegin {
+        kind: .Clear, color: T_SCENE_MS, resolve: T_SCENE, depth: T_DEPTH,
+        flags: PASS_LOAD_COLOR | PASS_LOAD_DEPTH | PASS_STORE_DEPTH,
+    }
+    assert cfg.closing(first).flags == PASS_STORE_DEPTH
+    let plain = config(640, 360, .None)
+    assert plain.closing(plain.scene_pass(.Flame, false)) == PassBegin {
+        kind: .Flame, color: T_SCENE, resolve: T_NONE, depth: T_DEPTH,
+        flags: PASS_LOAD_COLOR | PASS_LOAD_DEPTH | PASS_STORE_DEPTH,
+    }
+    assert PassBegin.shadow() == PassBegin { kind: .Shadow, color: T_NONE, resolve: T_NONE, depth: T_SHADOW, flags: PASS_STORE_DEPTH }
+}
+
+test "post sources pack one byte per slot from the low byte" {
+    let packed = post_sources(T_SCENE, T_BLOOM_0, T_NONE, T_LDR)
+    assert packed == 0x15FF0F03
+    assert post_source(packed, 0) == T_SCENE && post_source(packed, 1) == T_BLOOM_0
+    assert post_source(packed, 2) == T_NONE && post_source(packed, 3) == T_LDR
+    assert post_sources(T_NONE, T_NONE, T_NONE, T_NONE) == 0xFFFFFFFF
+}
+
+priv fn post_buffer(count: u64) -> Vec<PostParams> {
+    let blocks = Vec.with_capacity<PostParams>(count)
+    for _ in 0..count { blocks.push(PostParams.zeroed()) }
+    blocks
+}
+
+priv const FXAA: Fxaa = Fxaa { subpix: 0.75, edge_threshold: 0.166, edge_threshold_min: 0.0833 }
+
+priv fn one(source: u32) -> u32 { post_sources(source, T_NONE, T_NONE, T_NONE) }
+
+/// A perspective projection's depth terms: `[10]` and `[14]` are all depth prep reads.
+priv fn projection(near: f32, far: f32) -> [f32; 16] {
+    let m = [0.0f32; 16]
+    m[0] = 1.0
+    m[5] = 1.0
+    m[10] = -far / (far - near)
+    m[11] = -1.0
+    m[14] = -(far * near) / (far - near)
+    m
+}
+
+test "depth prep reads the scene's depth, one sample of it when multisampled, with the projection's depth terms" {
+    let proj = projection(1.0, 90.0)
+    for mode in [AaMode.None, AaMode.Fxaa, AaMode.Msaa4] {
+        let cfg = config(640, 360, mode)
+        let cmds = [GpuCmd.EndPass; 1]
+        let params = post_buffer(1)
+        let cmd_len: u64 = 0
+        let post_len: u64 = 0
+        assert emit_depth_prep(cfg, proj, mut cmds, mut params, mut cmd_len, mut post_len)
+        assert cmd_len == 1 && post_len == 1
+        let program = if mode == .Msaa4 { PostProgram.DepthPrepMs } else { PostProgram.DepthPrep }
+        assert cmds[0] == .Post(PostDraw { program, dst: T_SCENE_Z, sources: one(T_DEPTH), params: 0, flags: POST_BLEND_REPLACE })
+        assert params[0].v[0] == [proj[14], proj[10], 0.0, 0.0]
+        assert validate_frame(cfg.targets().slots, cmds, [SceneUniforms.storybook_raw(0.0)], params)?.posts == 1
+        assert !emit_depth_prep(cfg, proj, mut cmds, mut params, mut cmd_len, mut post_len)
+    }
+    // The terms turn the depth buffer's ends back into the planes they came from.
+    assert (proj[14] / (0.0 + proj[10]) - 1.0).abs() < 0.0001
+    assert (proj[14] / (1.0 + proj[10]) - 90.0).abs() < 0.01
+}
+
+priv const TAA: Taa = Taa {
+    blend: 0.1, blend_moving: 0.2, clip_still: 1.5, clip_moving: 0.9, clip_floor: 0.04, floor_reach: 0.25,
+    thin_keep: 1.5, thin_area: 0.25, thin_floor: 3.0,
+    steady: 30.0, steady_most: 5.0, steady_after: 24, steady_over: 24, depth_tolerance: 0.06, depth_stirred: 0.003,
+    mote_share: 2.0, lobe: 0.75, sample_falloff: 5.0, sharpen: 0.35,
+}
+
+priv fn post_draw(cmd: GpuCmd) -> PostDraw {
+    if cmd is .Post(draw) { return draw }
+    assert false
+    PostDraw { program: .Composite, dst: T_NONE, sources: 0, params: 0, flags: 0 }
+}
+
+priv fn pass_error(cfg: RenderConfig, begin: PassBegin) -> Option<GpuError> {
+    let outcome = try validate_frame(cfg.targets().slots, [GpuCmd.BeginPass(begin), GpuCmd.EndPass], [], [])
+    match outcome {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error),
+    }
+}
+
+priv fn post_error(cfg: RenderConfig, draw: PostDraw) -> Option<GpuError> {
+    let outcome = try validate_frame(cfg.targets().slots, [GpuCmd.Post(draw)], [SceneUniforms.storybook_raw(0.0)], post_buffer(1))
+    match outcome {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error),
+    }
+}
+
+test "passes need targets that exist with matching format, samples and size" {
+    let cfg = config(640, 360, .Msaa4)
+    let good = cfg.closing(cfg.scene_pass(.Opaque, true))
+    assert pass_error(cfg, good) is .None
+    assert pass_error(cfg, cfg.scene_pass(.Flame, false)) is .None
+    assert pass_error(cfg, PassBegin.shadow()) is .None
+
+    let p = good
+    p.color = TARGET_COUNT
+    assert pass_error(cfg, p) is .Some(.UnknownTarget(22))
+    p.color = T_HISTORY_A
+    assert pass_error(cfg, p) is .Some(.UnknownTarget(9))
+    p.color = T_NONE
+    assert pass_error(cfg, p) is .Some(.UnknownTarget(0xFFFFFFFF))
+    // A depth target or the drawable cannot take scene colour.
+    p.color = T_SHADOW
+    assert pass_error(cfg, p) is .Some(.TargetMismatch(1))
+    p.color = T_OUTPUT
+    assert pass_error(cfg, p) is .Some(.TargetMismatch(0))
+    p.color = T_SCENE_Z
+    assert pass_error(cfg, p) is .Some(.TargetMismatch(5))
+    // One-sample colour against four-sample depth.
+    p = good
+    p.color = T_SCENE
+    p.resolve = T_NONE
+    assert pass_error(cfg, p) is .Some(.TargetMismatch(4))
+    // Matching samples but half the size.
+    p.color = T_BLOOM_0
+    p.depth = T_SHADOW
+    assert pass_error(cfg, p) is .Some(.TargetMismatch(1))
+    p = good
+    p.depth = T_SCENE
+    assert pass_error(cfg, p) is .Some(.TargetMismatch(3))
+    p.depth = T_NONE
+    assert pass_error(cfg, p) is .Some(.UnknownTarget(0xFFFFFFFF))
+
+    p = good
+    p.resolve = T_BLOOM_0
+    assert pass_error(cfg, p) is .Some(.TargetMismatch(15))
+    p.resolve = T_SCENE_MS
+    assert pass_error(cfg, p) is .Some(.TargetMismatch(2))
+    p.resolve = T_LDR
+    assert pass_error(cfg, p) is .Some(.UnknownTarget(21))
+    p = good
+    p.flags = 8
+    assert pass_error(cfg, p) is .Some(.InvalidFlags)
+
+    let shadow = PassBegin.shadow()
+    shadow.color = T_SCENE
+    assert pass_error(cfg, shadow) is .Some(.TargetMismatch(3))
+    shadow = PassBegin.shadow()
+    shadow.resolve = T_SCENE
+    assert pass_error(cfg, shadow) is .Some(.TargetMismatch(3))
+    shadow = PassBegin.shadow()
+    shadow.depth = T_DEPTH
+    assert pass_error(cfg, shadow) is .Some(.TargetMismatch(4))
+
+    // Without multisampling there is nothing to resolve and no multisampled slot.
+    let plain = config(640, 360, .None)
+    assert pass_error(plain, plain.closing(plain.scene_pass(.Opaque, true))) is .None
+    assert pass_error(plain, good) is .Some(.UnknownTarget(2))
+    p = plain.scene_pass(.Opaque, true)
+    p.resolve = T_BLOOM_0
+    assert pass_error(plain, p) is .Some(.TargetMismatch(15))
+    assert pass_error(RenderConfig.new(), PassBegin.shadow()) is .Some(.UnknownTarget(1))
+}
+
+test "post draws need a colour destination, other sources and parameters in range" {
+    let cfg = config(640, 360, .Msaa4)
+    let good = PostDraw { program: .Composite, dst: T_OUTPUT, sources: post_sources(T_SCENE, T_BLOOM_0, T_NONE, T_NONE), params: 0, flags: 0 }
+    assert post_error(cfg, good) is .None
+
+    let d = good
+    d.dst = T_HISTORY_A
+    assert post_error(cfg, d) is .Some(.UnknownTarget(9))
+    d.dst = T_NONE
+    assert post_error(cfg, d) is .Some(.UnknownTarget(0xFFFFFFFF))
+    d.dst = T_SHADOW
+    assert post_error(cfg, d) is .Some(.TargetMismatch(1))
+    d.dst = T_SCENE_MS
+    assert post_error(cfg, d) is .Some(.TargetMismatch(2))
+
+    d = good
+    d.sources = post_sources(T_SCENE, T_LDR, T_NONE, T_NONE)
+    assert post_error(cfg, d) is .Some(.UnknownTarget(21))
+    d.sources = post_sources(T_NONE, T_NONE, T_NONE, 200)
+    assert post_error(cfg, d) is .Some(.UnknownTarget(200))
+    d.sources = post_sources(T_SCENE, T_OUTPUT, T_NONE, T_NONE)
+    assert post_error(cfg, d) is .Some(.PostFeedback(0))
+    d.dst = T_BLOOM_0
+    assert post_error(cfg, d) is .Some(.TargetMismatch(0))
+    d.sources = post_sources(T_SCENE_MS, T_NONE, T_NONE, T_NONE)
+    assert post_error(cfg, d) is .Some(.TargetMismatch(2))
+    d.sources = post_sources(T_NONE, T_NONE, T_BLOOM_0, T_NONE)
+    assert post_error(cfg, d) is .Some(.PostFeedback(15))
+    // Colour programs sample colour: a depth target has no place in their slots.
+    d.sources = post_sources(T_SHADOW, T_NONE, T_NONE, T_NONE)
+    assert post_error(cfg, d) is .Some(.TargetMismatch(1))
+    d.sources = post_sources(T_NONE, T_NONE, T_NONE, T_NONE)
+    assert post_error(cfg, d) is .None
+
+    // Depth prep takes depth at slot 0 and nowhere else, with the sample count its program reads.
+    let plain = config(640, 360, .None)
+    let prep = PostDraw { program: .DepthPrepMs, dst: T_SCENE_Z, sources: one(T_DEPTH), params: 0, flags: 0 }
+    assert post_error(cfg, prep) is .None
+    assert post_error(plain, prep) is .Some(.TargetMismatch(4))
+    prep.program = .DepthPrep
+    assert post_error(plain, prep) is .None
+    assert post_error(cfg, prep) is .Some(.TargetMismatch(4))
+    prep.sources = one(T_SHADOW)
+    assert post_error(cfg, prep) is .None
+    prep.sources = one(T_SCENE)
+    assert post_error(cfg, prep) is .Some(.TargetMismatch(3))
+    prep.sources = post_sources(T_SHADOW, T_SHADOW, T_NONE, T_NONE)
+    assert post_error(cfg, prep) is .Some(.TargetMismatch(1))
+
+    d = good
+    d.params = 1
+    assert post_error(cfg, d) is .Some(.PostParamsRange)
+    d = good
+    d.flags = 8
+    assert post_error(cfg, d) is .Some(.InvalidFlags)
+    d.flags = POST_BLEND_MASK | POST_LOAD
+    assert post_error(cfg, d) is .Some(.InvalidFlags)
+    // Blending reads a destination that was not kept.
+    d.flags = POST_BLEND_ADD
+    assert post_error(cfg, d) is .Some(.InvalidFlags)
+    d.flags = POST_BLEND_OVER
+    assert post_error(cfg, d) is .Some(.InvalidFlags)
+    d.flags = POST_BLEND_OVER | POST_LOAD
+    assert post_error(cfg, d) is .None
+    d.flags = POST_LOAD
+    assert post_error(cfg, d) is .None
+}
+
+test "depth prep is refused without the depth it reads, for either sample count" {
+    for (mode, program) in [(AaMode.None, PostProgram.DepthPrep), (AaMode.Msaa4, PostProgram.DepthPrepMs)] {
+        let cfg = config(640, 360, mode)
+        let prep = PostDraw { program, dst: T_SCENE_Z, sources: one(T_DEPTH), params: 0, flags: 0 }
+        assert post_error(cfg, prep) is .None
+        // A host has only a colour stand-in for an empty slot, which a depth binding refuses.
+        prep.sources = one(T_NONE)
+        assert post_error(cfg, prep) is .Some(.UnknownTarget(0xFFFFFFFF))
+        prep.sources = post_sources(T_NONE, T_SCENE, T_NONE, T_NONE)
+        assert post_error(cfg, prep) is .Some(.UnknownTarget(0xFFFFFFFF))
+    }
+}
+
+test "nothing draws into a target its own draws are bound without naming it" {
+    // Every post draw is bound the mirror image along with the scene uniforms.
+    let cfg = config(640, 360, .None)
+    let down = PostDraw { program: .BloomDown, dst: T_REFLECT, sources: one(T_SCENE), params: 0, flags: 0 }
+    assert post_error(cfg, down) is .Some(.PostFeedback(6))
+    down.sources = one(T_REFLECT)
+    down.dst = T_VOLUME
+    assert post_error(cfg, down) is .None
+
+    // Scene fragments are bound it too, unless it is the pass's own colour target. At one
+    // pixel it is the size of the scene, which is all that kept it from being resolved into.
+    let dot = config(1, 1, .Msaa4)
+    let resolving = dot.closing(dot.scene_pass(.Opaque, true))
+    assert pass_error(dot, resolving) is .None
+    resolving.resolve = T_REFLECT
+    assert pass_error(dot, resolving) is .Some(.TargetMismatch(6))
+    assert pass_error(dot, mirror_pass(.ReflectOpaque, true)) is .None
+
+    // Only a shadow pass draws the shadow map, which scene fragments read.
+    let square = config(1024, 1024, .None)
+    let lit = square.scene_pass(.Opaque, true)
+    assert pass_error(square, lit) is .None
+    lit.depth = T_SHADOW
+    assert pass_error(square, lit) is .Some(.TargetMismatch(1))
+    assert pass_error(square, PassBegin.shadow()) is .None
+}
+
+priv fn uniforms_error(scene: SceneUniforms) -> Option<GpuError> {
+    let cfg = config(640, 360, .None)
+    let cmds = [GpuCmd.BeginPass(cfg.scene_pass(.Opaque, true)), GpuCmd.SetUniforms(0), GpuCmd.EndPass]
+    let outcome = try validate_frame(cfg.targets().slots, cmds, [scene.clone()], [])
+    match outcome {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error),
+    }
+}
+
+test "uniforms are refused when their contact shadow ranges leave the occluders they hold" {
+    let scene = SceneUniforms.storybook_raw(0.0)
+    assert uniforms_error(scene) is .None
+    let full = [[0.0f32, 0.0, 0.0, 0.5]; 32]
+    assert scene.set_contact_occluders(full)
+    assert uniforms_error(scene) is .None
+    // The shaders walk a slab's range without looking at the count.
+    let past = scene.clone()
+    past.contact_bins[3][2] = 30 | (33 << 8)
+    assert uniforms_error(past) is .Some(.InvalidUniforms)
+    past = scene.clone()
+    past.contact_bins[0][0] = 9 | (8 << 8)
+    assert uniforms_error(past) is .Some(.InvalidUniforms)
+    past = scene.clone()
+    past.contact_meta[0] = 33
+    assert uniforms_error(past) is .Some(.InvalidUniforms)
+    // Fewer occluders than a range reaches leave stale records in it.
+    past = scene.clone()
+    past.contact_meta[0] = 4
+    assert uniforms_error(past) is .Some(.InvalidUniforms)
+}
+
+test "a full-precision target is read only where a program reads without filtering, and nothing blends into it" {
+    let cfg = config(1280, 720, .Taa)
+    let draw = PostDraw { program: .Luminance, dst: T_LUM_B, sources: post_sources(T_BLOOM_0 + 5, T_LUM_A, T_NONE, T_NONE), params: 0, flags: POST_BLEND_REPLACE }
+    assert post_error(cfg, draw) is .None
+    // The slots the three programs read the adapted luminance from, with the sampler that
+    // takes the nearest texel.
+    draw = PostDraw { program: .BloomDown, dst: T_BLOOM_0, sources: post_sources(T_HISTORY_A, T_LUM_A, T_NONE, T_NONE), params: 0, flags: POST_BLEND_REPLACE }
+    assert post_error(cfg, draw) is .None
+    draw = PostDraw { program: .Composite, dst: T_OUTPUT, sources: post_sources(T_HISTORY_A, T_BLOOM_0, T_NONE, T_LUM_A), params: 0, flags: POST_BLEND_REPLACE }
+    assert post_error(cfg, draw) is .None
+
+    // Anywhere else a program filters what it reads, which no host can do to such a
+    // target without a feature it may lack.
+    draw.sources = post_sources(T_HISTORY_A, T_LUM_A, T_NONE, T_LUM_B)
+    assert post_error(cfg, draw) is .Some(.TargetMismatch(13))
+    draw = PostDraw { program: .BloomDown, dst: T_BLOOM_0, sources: one(T_LUM_A), params: 0, flags: POST_BLEND_REPLACE }
+    assert post_error(cfg, draw) is .Some(.TargetMismatch(13))
+    draw = PostDraw { program: .BloomUp, dst: T_BLOOM_0, sources: post_sources(T_BLOOM_0 + 1, T_LUM_A, T_NONE, T_NONE), params: 0, flags: POST_BLEND_REPLACE }
+    assert post_error(cfg, draw) is .Some(.TargetMismatch(13))
+    draw = PostDraw { program: .Fxaa, dst: T_OUTPUT, sources: one(T_LUM_B), params: 0, flags: POST_BLEND_REPLACE }
+    assert post_error(cfg, draw) is .Some(.TargetMismatch(14))
+    // Nor can one blend into it.
+    draw = PostDraw { program: .Luminance, dst: T_LUM_B, sources: post_sources(T_BLOOM_0 + 5, T_LUM_A, T_NONE, T_NONE), params: 0, flags: POST_BLEND_OVER | POST_LOAD }
+    assert post_error(cfg, draw) is .Some(.TargetMismatch(14))
+    draw.flags = POST_BLEND_ADD | POST_LOAD
+    assert post_error(cfg, draw) is .Some(.TargetMismatch(14))
+    // And no scene pass draws into it.
+    let pass = cfg.scene_pass(.Opaque, true)
+    pass.color = T_LUM_A
+    assert pass_error(config(1280, 720, .None), pass) is .Some(.TargetMismatch(13))
+}
+
+test "uniforms without a baked volume compare it with a light that is there, and none compare it with nothing" {
+    // No bake: the volume is scaled to nothing, and open space holds a unit of light from
+    // every side, so every reflection finds the studio hidden rather than 0 / 0 of it.
+    for dark in [0.0f32, 1.0] {
+        let scene = SceneUniforms.storybook_raw(dark)
+        assert scene.gi_bake_origin[3] == 0.0 && scene.gi_open == [1.0, 0.0, 0.0, 0.0]
+        assert uniforms_error(scene) is .None
+    }
+    // The shaders divide by L0 + L1 . R for a unit R, which reaches L0 - |L1|.
+    let scene = SceneUniforms.storybook_raw(0.0)
+    scene.gi_open = [0.0; 4]
+    assert uniforms_error(scene) is .Some(.InvalidUniforms)
+    scene.gi_open = [0.5, 0.3, 0.0, 0.4]
+    assert uniforms_error(scene) is .Some(.InvalidUniforms)
+    scene.gi_open = [0.5, 0.3, 0.0, 0.39]
+    assert uniforms_error(scene) is .None
+    scene.gi_open = [-1.0, 0.0, 0.0, 0.0]
+    assert uniforms_error(scene) is .Some(.InvalidUniforms)
+    scene.gi_open = [std.f32.NAN, 0.0, 0.0, 0.0]
+    assert uniforms_error(scene) is .Some(.InvalidUniforms)
+}
+
+test "post draws are refused inside a pass and need a uniform block, and uniform indices are checked" {
+    let cfg = config(640, 360, .Msaa4)
+    let targets = cfg.targets().slots
+    let begin = GpuCmd.BeginPass(cfg.scene_pass(.Opaque, true))
+    let post = GpuCmd.Post(PostDraw { program: .BloomDown, dst: T_BLOOM_0, sources: one(T_SCENE), params: 0, flags: 0 })
+    let params = post_buffer(1)
+    assert (try validate_frame(targets, [begin, post, GpuCmd.EndPass], [], params)) is .Err(.PostInPass)
+    let scene = [SceneUniforms.storybook_raw(0.0)]
+    assert validate_frame(targets, [begin, GpuCmd.EndPass, post], scene, params)? == FrameStats { passes: 1, draws: 0, instances: 0, posts: 1 }
+    // Hosts bind the frame's last uniform block to every post draw.
+    assert (try validate_frame(targets, [begin, GpuCmd.EndPass, post], [], params)) is .Err(.MissingUniforms)
+    assert (try validate_frame(targets, [begin, GpuCmd.SetUniforms(0), GpuCmd.EndPass], [], params)) is .Err(.InvalidUniforms)
+    assert validate_frame(targets, [begin, GpuCmd.SetUniforms(0), GpuCmd.EndPass], scene, params)?.passes == 1
+    assert (try validate_frame(targets, [begin, GpuCmd.SetUniforms(1), GpuCmd.EndPass], scene, params)) is .Err(.InvalidUniforms)
+}
+
+test "recording keeps the post draws of the last successful submission" {
+    provide { RecordingGpuHost } {
+        let h = GpuState.new()
+        let b = CommandBuffer.new()
+        let down = PostDraw { program: .BloomDown, dst: T_BLOOM_0, sources: one(T_SCENE), params: 0, flags: 0 }
+        b.post(down.program, down.dst, down.sources, down.flags, PostParams.zeroed())
+        // A state that was never configured has no targets at all.
+        assert (try GpuHost.submit(mut h, b, [])) is .Err(.UnknownTarget(15))
+        let cfg = config(640, 360, .None)
+        GpuHost.configure(mut h, cfg)
+        assert (try GpuHost.submit(mut h, b, [])) is .Err(.MissingUniforms)
+        b.reset()
+        b.begin_pass(cfg.scene_pass(.Opaque, true))
+        b.set_uniforms(SceneUniforms.storybook_raw(0.0))
+        b.end_pass()
+        b.post(down.program, down.dst, down.sources, down.flags, PostParams.zeroed())
+        assert GpuHost.submit(mut h, b, [])? == FrameStats { passes: 1, draws: 0, instances: 0, posts: 1 }
+        assert h.posts().len() == 1 && h.posts()[0] == down
+        b.reset()
+        b.post(.BloomUp, T_BLOOM_0, one(T_BLOOM_0), POST_BLEND_ADD | POST_LOAD, PostParams.zeroed())
+        assert (try GpuHost.submit(mut h, b, [])) is .Err(.PostFeedback(15))
+        assert h.posts().len() == 1 && h.posts()[0] == down
+        // Reflect passes take the layers of the passes they mirror.
+        GpuHost.upload(mut h, TRIANGLE, [VERTEX; 3], [0, 1, 2])?
+        let objects = [OBJECT, OBJECT]
+        objects[1].layer = .Flame
+        let d = DRAW
+        d.instance_count = 1
+        b.reset()
+        for kind in [PassKind.ReflectOpaque, PassKind.ReflectFlame] {
+            b.begin_pass(cfg.scene_pass(kind, kind == .ReflectOpaque))
+            b.set_uniforms(SceneUniforms.storybook_raw(0.0))
+            b.draw_indexed_instanced(d)
+            b.end_pass()
+            d.first_instance = 1
+        }
+        assert GpuHost.submit(mut h, b, objects)? == FrameStats { passes: 2, draws: 2, instances: 2, posts: 0 }
+        assert h.posts().is_empty() && h.draws()[1].pass == .ReflectFlame
+        d.first_instance = 0
+        b.reset()
+        b.begin_pass(cfg.scene_pass(.ReflectFlame, true))
+        b.set_uniforms(SceneUniforms.storybook_raw(0.0))
+        b.draw_indexed_instanced(d)
+        b.end_pass()
+        assert (try GpuHost.submit(mut h, b, objects)) is .Err(.WrongLayer)
+    }
+}

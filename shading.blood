@@ -1,0 +1,90 @@
+/// What the scene shaders may leave out of a draw. A host builds its scene fragment program
+/// once for each set of features a frame asks for, with the features as a constant of the
+/// program, so that one built without a feature holds none of the work behind it: on the
+/// GPUs this runs on, a branch the surface decides costs what both of its sides do.
+namespace gpu_host
+
+/// A lobe of the surface's own, which mirrors the room and takes highlights: every material
+/// `SpecularTuning.highlights` holds for.
+pub const SHADE_LOBES: u32 = 1
+/// A clear coat.
+pub const SHADE_COAT: u32 = 2
+/// A fabric's sheen.
+pub const SHADE_SHEEN: u32 = 4
+/// Light that wraps round the body and shines through it.
+pub const SHADE_BODY: u32 = 8
+/// A brew that boils, facets that glint, iridescence and a rim that glows.
+pub const SHADE_EFFECTS: u32 = 16
+/// Relief from a `TEX_SURFACE` layer.
+pub const SHADE_RELIEF: u32 = 32
+/// Floorboards, laid and traced for parallax where a surface with relief lies in their plane,
+/// with the mirror image in their polish.
+pub const SHADE_BOARDS: u32 = 64
+/// The picture lights, which a frame has where `SceneUniforms.picture_color[3]` is above 0.5.
+pub const SHADE_PICTURE: u32 = 128
+
+/// Blend by geometric coverage. An opaque draw keeps depth and scene alpha, a mote
+/// weights its usual colour and reactive mask by the same coverage.
+pub const SHADE_COVERAGE: u32 = 256
+
+/// What a material may ask for.
+pub const SHADE_MATERIAL: u32 = 127
+/// The mask of every supported feature.
+pub const SHADE_ALL: u32 = SHADE_MATERIAL | SHADE_PICTURE | SHADE_COVERAGE
+/// A pass begins with all general features. The floor trace and mirror lookup
+/// are exclusive to the opaque floor program chosen by `GpuCmd.SetShading`.
+pub const SHADE_DEFAULT: u32 = SHADE_ALL & ~(SHADE_BOARDS | SHADE_COVERAGE)
+pub const SHADE_FLOOR: u32 = SHADE_LOBES | SHADE_COAT | SHADE_RELIEF | SHADE_BOARDS
+pub const SHADE_WIRE: u32 = SHADE_LOBES | SHADE_COVERAGE
+
+/// The features `m` asks for under `t`, of `SHADE_MATERIAL`. A draw shaded without one of
+/// them shows the material wrongly; one shaded with more shows it as it is.
+pub fn SpecularTuning.shading(t: SpecularTuning, m: Material) -> u32 {
+    let needs: u32 = 0
+    if t.highlights(m) { needs = needs | SHADE_LOBES }
+    if m.layers[0] > 0.0 { needs = needs | SHADE_COAT }
+    if m.layers[2] > 0.0 { needs = needs | SHADE_SHEEN }
+    if m.layers[3] != 0.0 { needs = needs | SHADE_BODY }
+    if m.detail[3] == EFFECT_BOIL || m.detail[3] == EFFECT_SPARKLE || m.glow[2] != 0.0 || m.glow[3] > 0.0 {
+        needs = needs | SHADE_EFFECTS
+    }
+    if m.relief[0] >= 0.0 { needs = needs | SHADE_RELIEF }
+    if m.detail[3] == EFFECT_BOARDS { needs = needs | SHADE_BOARDS }
+    needs
+}
+
+/// The sets of material features a frame's draws are sorted into, so that a frame needs a
+/// handful of programs and not one for every combination: plaster, paper and stone; smooth
+/// surfaces with a lobe; worked metal, wood and leather; gloss paint; the waxed floor;
+/// fabrics; wax, liquid and crystal; everything else; then enamel wires, which need the opaque colour behind them.
+pub const SHADING_CLASSES: [u32; 9] = [
+    SHADE_RELIEF,
+    SHADE_LOBES,
+    SHADE_LOBES | SHADE_RELIEF,
+    SHADE_LOBES | SHADE_COAT,
+    SHADE_FLOOR,
+    SHADE_SHEEN | SHADE_RELIEF,
+    SHADE_LOBES | SHADE_BODY | SHADE_EFFECTS,
+    SHADE_MATERIAL & ~SHADE_BOARDS,
+    SHADE_WIRE,
+]
+pub const SHADING_CLASS_COUNT: u64 = 9
+
+/// Opaque triangles request material features, plus coverage on enamel wires.
+/// Picture lights are set per frame and particle coverage is set per pass.
+pub fn supports_shading(needs: u32) -> bool {
+    if (needs & SHADE_COVERAGE) != 0 { return (needs & ~SHADE_WIRE) == 0 }
+    if (needs & SHADE_BOARDS) != 0 { return (needs & ~SHADE_FLOOR) == 0 }
+    (needs & ~SHADE_MATERIAL) == 0
+}
+
+/// The first class with the same floor bit that holds every feature of `needs`.
+/// Requires `supports_shading(needs)`.
+pub fn shading_class(needs: u32) -> u64 {
+    assert supports_shading(needs)
+    let class: u64 = 0
+    while (needs & ~SHADING_CLASSES[class]) != 0 || (SHADING_CLASSES[class] & SHADE_BOARDS) != (needs & SHADE_BOARDS) {
+        class += 1
+    }
+    class
+}

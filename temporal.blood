@@ -1,0 +1,183 @@
+namespace gpu_host
+
+/// Frames before the sub-pixel jitter sequence repeats.
+pub const JITTER_PERIOD: u32 = 16
+
+/// Element `index` of the Halton sequence in `base`, in 0..1.
+priv fn halton(index: u32, base: u32) -> f64 {
+    let fraction: f64 = 1.0
+    let value: f64 = 0.0
+    let rest = index
+    while rest > 0 {
+        fraction = fraction / base.to_f64()
+        value += fraction * (rest % base).to_f64()
+        rest = rest / base
+    }
+    value
+}
+
+/// Where frame `index` of a temporal mode samples every pixel: an offset from the pixel's
+/// centre in render pixels, x right and y down. The offsets are Halton(2, 3) points moved
+/// to a zero mean, so a pixel accumulated over `JITTER_PERIOD` frames is centred on itself,
+/// and each stays within half a pixel.
+pub fn taa_jitter(index: u32) -> [f32; 2] {
+    let mean: [f64; 2] = [0.0, 0.0]
+    for i in 1..=JITTER_PERIOD {
+        mean[0] += halton(i, 2)
+        mean[1] += halton(i, 3)
+    }
+    let at = index % JITTER_PERIOD + 1
+    let period = JITTER_PERIOD.to_f64()
+    [(halton(at, 2) - mean[0] / period).to_f32(), (halton(at, 3) - mean[1] / period).to_f32()]
+}
+
+/// The column-major perspective `projection` moved so that each pixel of a `width` by
+/// `height` target samples the scene `jitter` pixels from its centre, x right and y down.
+/// Depth and clip w are unchanged.
+pub fn jittered(projection: [f32; 16], jitter: [f32; 2], width: u32, height: u32) -> [f32; 16] {
+    let m = projection
+    // Clip w is the negated view z, so a share of z in clip x or y is a constant NDC shift.
+    // Sampling to the right of the centre is the image moving left.
+    m[8] += 2.0 * jitter[0] / width.to_f32()
+    m[9] -= 2.0 * jitter[1] / height.to_f32()
+    m
+}
+
+priv fn inverse(m: [f64; 16]) -> Option<[f64; 16]> {
+    let inv = [0.0f64; 16]
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10]
+    inv[4] = m[4] * m[11] * m[14] - m[4] * m[10] * m[15] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10]
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9]
+    inv[12] = m[4] * m[10] * m[13] - m[4] * m[9] * m[14] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9]
+    inv[1] = m[1] * m[11] * m[14] - m[1] * m[10] * m[15] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10]
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10]
+    inv[9] = m[0] * m[11] * m[13] - m[0] * m[9] * m[15] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9]
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9]
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6]
+    inv[6] = m[0] * m[7] * m[14] - m[0] * m[6] * m[15] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6]
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5]
+    inv[14] = m[0] * m[6] * m[13] - m[0] * m[5] * m[14] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5]
+    inv[3] = m[1] * m[7] * m[10] - m[1] * m[6] * m[11] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6]
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6]
+    inv[11] = m[0] * m[7] * m[9] - m[0] * m[5] * m[11] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5]
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5]
+    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12]
+    if det == 0.0 || !std.f64.is_finite(det) { return .None }
+    for i in 0u64..16 {
+        inv[i] = inv[i] / det
+    }
+    .Some(inv)
+}
+
+/// The matrix that takes the clip-space position `current` gives a point at rest to the
+/// one `previous` gave it: `previous × current⁻¹`, both column-major view-projections. It
+/// is exactly the identity when the two are equal, so a camera at rest reprojects every
+/// pixel onto itself. `.None` when `current` cannot be inverted, equal to `previous` or not.
+pub fn reprojection(current: [f32; 16], previous: [f32; 16]) -> Option<[f32; 16]> {
+    let same = true
+    let cur = [0.0f64; 16]
+    let prev = [0.0f64; 16]
+    for i in 0u64..16 {
+        if current[i] != previous[i] { same = false }
+        cur[i] = current[i].to_f64()
+        prev[i] = previous[i].to_f64()
+    }
+    let .Some(inv) = inverse(cur) else { return .None }
+    if same { return .Some(IDENTITY) }
+    let out = [0.0f32; 16]
+    for col in 0u64..4 {
+        for row in 0u64..4 {
+            let sum: f64 = 0.0
+            for k in 0u64..4 {
+                sum += prev[k * 4 + row] * inv[col * 4 + k]
+            }
+            out[col * 4 + row] = sum.to_f32()
+        }
+    }
+    .Some(out)
+}
+
+/// The number of the frame after frame `frame`. The count wraps from the largest number to
+/// 0, so a session of any length keeps counting.
+@overflow(wrap) pub fn next_frame(frame: u32) -> u32 {
+    frame + 1
+}
+
+/// What a temporal mode carries from one frame to the next: which history target the last
+/// frame wrote, for which drawable and scene, and the camera it was drawn with.
+@repr(C) @derive(Copy) pub struct Temporal {
+    priv live: u32
+    priv next_frame: u32
+    priv width: u32
+    priv height: u32
+    priv scene: u32
+    priv written: u32
+    priv frames: u32
+    priv view_proj: [f32; 16]
+}
+
+/// One frame of a temporal mode. The resolve reads `history`, when `history_valid`, and
+/// writes `target`, which everything after it reads as the frame's colour.
+@derive(Copy) pub struct TemporalFrame {
+    /// Where each pixel samples the scene, from `taa_jitter`.
+    pub jitter: [f32; 2]
+    pub history: u32
+    pub target: u32
+    /// False when there is nothing to accumulate onto: the resolve must ignore `history`.
+    pub history_valid: bool
+    /// Even a frame with no history can seed the next one if its camera is invertible.
+    priv camera_valid: bool
+    /// From this frame's unjittered clip space to the history's, from `reprojection`.
+    pub reproject: [f32; 16]
+}
+
+/// Whether the view is where the history's was, so that every pixel's history is the
+/// history's own pixel.
+pub fn TemporalFrame.still(f: TemporalFrame) -> bool { f.history_valid && f.reproject == IDENTITY }
+
+pub fn Temporal.new() -> Temporal {
+    Temporal {
+        live: 0, next_frame: 0, width: 0, height: 0, scene: 0, written: T_HISTORY_B, frames: 0, view_proj: IDENTITY,
+    }
+}
+
+/// The unjittered view-projection of the last committed frame.
+pub fn Temporal.view_proj(t: Temporal) -> [f32; 16] { t.view_proj }
+
+/// Plans frame number `frame`, counting the frames drawn before it, of `scene` through the
+/// unjittered `view_proj`. History is valid only when the frame before this one was
+/// committed for the same drawable size and scene: it is not after the first frame, a
+/// frame in another mode, a resize, a scene change or a camera that cannot be inverted.
+pub fn Temporal.plan(t: Temporal, cfg: RenderConfig, scene: u32, frame: u32, view_proj: [f32; 16]) -> TemporalFrame {
+    let output = cfg.target(T_OUTPUT)
+    let history = t.written
+    let target = if history == T_HISTORY_A { T_HISTORY_B } else { T_HISTORY_A }
+    let continues = t.live != 0 && t.next_frame == frame && t.width == output.width &&
+        t.height == output.height && t.scene == scene
+    let jitter = taa_jitter(t.frames)
+    let back = reprojection(view_proj, if continues { t.view_proj } else { view_proj })
+    if back is .Some(reproject) {
+        return TemporalFrame { jitter, history, target, history_valid: continues, camera_valid: true, reproject }
+    }
+    TemporalFrame { jitter, history, target, history_valid: false, camera_valid: false, reproject: IDENTITY }
+}
+
+/// Forgets the frames before: the next one accumulates onto nothing. The jitter cycle and
+/// the alternation of history targets carry on.
+pub fn Temporal.restart(mut t: Temporal) {
+    t.live = 0
+}
+
+/// Records that the frame `plan` described was written as frame number `frame` of `scene`
+/// through the unjittered `view_proj`, so that the next frame can accumulate onto it.
+pub fn Temporal.commit(mut t: Temporal, cfg: RenderConfig, scene: u32, frame: u32, view_proj: [f32; 16], plan: TemporalFrame) {
+    let output = cfg.target(T_OUTPUT)
+    t.live = if plan.camera_valid { 1 } else { 0 }
+    t.next_frame = next_frame(frame)
+    t.width = output.width
+    t.height = output.height
+    t.scene = scene
+    t.written = plan.target
+    t.frames = (t.frames + 1) % JITTER_PERIOD
+    t.view_proj = view_proj
+}

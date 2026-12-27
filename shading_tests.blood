@@ -1,0 +1,123 @@
+namespace gpu_host
+
+test "a material asks for the features the shaders test its row for" {
+    let t = SPECULAR
+    assert t.shading(material(.Shell, FINISH_MATTE)) == SHADE_RELIEF
+    assert t.shading(material(.Item, FINISH_STONE)) == SHADE_RELIEF | SHADE_SHEEN
+    assert t.shading(material(.Item, FINISH_MATTE)) == SHADE_LOBES | SHADE_RELIEF
+    assert t.shading(material(.Item, FINISH_GOLD)) == SHADE_LOBES | SHADE_RELIEF
+    assert t.shading(material(.Shell, FINISH_GOLD)) == SHADE_LOBES
+    assert t.shading(material(.Shell, FINISH_GLOSS)) == SHADE_LOBES | SHADE_RELIEF
+    assert t.shading(material(.Item, FINISH_GLASS)) == SHADE_LOBES | SHADE_EFFECTS
+    assert t.shading(material(.Item, FINISH_ACRYLIC)) == SHADE_LOBES | SHADE_EFFECTS
+    assert t.shading(material(.Item, FINISH_GLOW)) == SHADE_LOBES
+    assert t.shading(material(.Item, FINISH_MIRROR)) == SHADE_LOBES
+    assert t.shading(material(.Painted, FINISH_GLOSS)) == SHADE_LOBES | SHADE_RELIEF
+    assert t.shading(material(.Shell, FINISH_WOOD)) == SHADE_LOBES | SHADE_COAT | SHADE_RELIEF | SHADE_BOARDS
+    assert t.shading(material(.Rug, FINISH_CLOTH)) == SHADE_SHEEN | SHADE_RELIEF
+    assert t.shading(material(.Item, FINISH_LIQUID)) == SHADE_LOBES | SHADE_BODY | SHADE_EFFECTS
+    assert t.shading(material(.Item, FINISH_CRYSTAL)) == SHADE_LOBES | SHADE_BODY | SHADE_EFFECTS
+    assert t.shading(material(.Item, FINISH_WAX)) == SHADE_LOBES | SHADE_BODY | SHADE_EFFECTS
+    assert t.shading(material(.Item, FINISH_PEARL)) == SHADE_LOBES | SHADE_COAT | SHADE_EFFECTS
+    let table = material_table()
+    for row in 0..table.len() {
+        let needs = t.shading(table[row])
+        assert (needs & ~SHADE_MATERIAL) == 0
+        // A coat is a lobe, so a surface that asks for one asks for both.
+        assert (needs & SHADE_COAT) == 0 || (needs & SHADE_LOBES) != 0
+        // A matte material asks for none of what `Material.matte` takes from it, and for
+        // nothing it did not ask for before.
+        let matte = t.shading(table[row].matte())
+        assert (matte & (SHADE_LOBES | SHADE_COAT | SHADE_SHEEN | SHADE_BODY)) == 0 && (matte & ~needs) == 0
+        assert (t.shading(table[row].flat()) & ~needs) == 0
+        // Only pearl, a coat over iridescence, is left to the class that holds everything.
+        if (row % FINISH_COUNT.to_u64()) != FINISH_PEARL.to_u64() {
+            assert shading_class(needs) < SHADING_CLASS_COUNT - 2
+        }
+    }
+}
+
+test "only classifiable surface features can be requested before adding picture lights" {
+    for needs in 0u32..=SHADE_ALL {
+        let supported = false
+        for mask in SHADING_CLASSES {
+            if (needs & ~mask) == 0 && (needs & SHADE_BOARDS) == (mask & SHADE_BOARDS) {
+                supported = true
+            }
+        }
+        assert supports_shading(needs) == supported
+        if supported { assert (needs & ~SHADING_CLASSES[shading_class(needs)]) == 0 }
+    }
+    assert !supports_shading(SHADE_PICTURE)
+    assert !supports_shading(SHADE_BOARDS | SHADE_BODY)
+    assert !supports_shading(SHADE_COVERAGE | SHADE_COAT)
+    assert !supports_shading(512) && !supports_shading(std.u32.MAX)
+}
+
+test "every supported set of features is sorted into the first class that holds it" {
+    assert SHADING_CLASSES.len() == SHADING_CLASS_COUNT
+    assert SHADE_DEFAULT == SHADE_ALL & ~(SHADE_BOARDS | SHADE_COVERAGE)
+    for mask in SHADING_CLASSES {
+        assert (mask & SHADE_BOARDS) == 0 || mask == SHADE_FLOOR
+    }
+    assert SHADING_CLASSES[SHADING_CLASS_COUNT - 2] == SHADE_MATERIAL & ~SHADE_BOARDS
+    assert SHADE_ALL == SHADE_MATERIAL | SHADE_PICTURE | SHADE_COVERAGE && (SHADE_MATERIAL & SHADE_PICTURE) == 0
+    for needs in 0u32..=SHADE_MATERIAL {
+        if (needs & SHADE_BOARDS) != 0 && (needs & ~SHADE_FLOOR) != 0 { continue }
+        let class = shading_class(needs)
+        assert (needs & ~SHADING_CLASSES[class]) == 0
+        assert (needs & SHADE_BOARDS) == (SHADING_CLASSES[class] & SHADE_BOARDS)
+        for before in 0..class {
+            let mask = SHADING_CLASSES[before]
+            assert (needs & ~mask) != 0 || (needs & SHADE_BOARDS) != (mask & SHADE_BOARDS)
+        }
+    }
+    assert shading_class(SHADE_LOBES | SHADE_COVERAGE) == SHADING_CLASS_COUNT - 1
+    assert shading_class(0) == 0 && shading_class(SHADE_RELIEF) == 0 && shading_class(SHADE_LOBES) == 1
+    assert shading_class(SHADE_LOBES | SHADE_RELIEF) == 2 && shading_class(SHADE_LOBES | SHADE_COAT) == 3
+    assert shading_class(SHADE_LOBES | SHADE_COAT | SHADE_RELIEF) == SHADING_CLASS_COUNT - 2 && shading_class(SHADE_SHEEN) == 5
+    assert shading_class(SHADE_LOBES | SHADE_BODY) == 6
+    assert shading_class(SHADE_LOBES | SHADE_SHEEN) == SHADING_CLASS_COUNT - 2
+}
+
+priv fn shading_error(kind: PassKind, features: u32) -> Option<GpuError> {
+    let cmds = [GpuCmd.BeginPass(begin(kind)), GpuCmd.SetShading(features), GpuCmd.EndPass]
+    let outcome = try validate_frame(msaa().targets().slots, cmds, [], [])
+    match outcome {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "shading is set inside the passes that shade surfaces, to features there are" {
+    assert shading_error(.Opaque, 0) is .None
+    assert shading_error(.Opaque, SHADE_ALL) is .None
+    assert shading_error(.Clear, SHADE_LOBES) is .None
+    assert shading_error(.Mote, SHADE_LOBES) is .None
+    assert shading_error(.Shadow, SHADE_ALL) is .Some(.InvalidPass)
+    assert shading_error(.Flame, SHADE_ALL) is .Some(.InvalidPass)
+    assert shading_error(.Opaque, SHADE_COVERAGE | SHADE_COAT | SHADE_LOBES) is .None
+    assert shading_error(.Opaque, 512) is .Some(.UnknownShading(512))
+    assert (try validate_frame(msaa().targets().slots, [GpuCmd.SetShading(0)], [], [])) is .Err(.InvalidPass)
+}
+
+test "a draw is recorded with the shading set before it, which every pass begins without" {
+    provide { RecordingGpuHost } {
+        let h = GpuState.new()
+        GpuHost.configure(mut h, msaa())
+        GpuHost.upload(mut h, TRIANGLE, [VERTEX; 3], [0, 1, 2])?
+        let d = Draw { mesh: TRIANGLE.id, first_index: 0, index_count: 3, first_instance: 0, instance_count: 1 }
+        let b = CommandBuffer.new()
+        for _ in 0..2 {
+            b.begin_pass(begin(.Opaque))
+            b.set_uniforms(SceneUniforms.storybook_raw(0.5))
+            b.draw_indexed_instanced(d)
+            b.set_shading(SHADE_LOBES)
+            b.draw_indexed_instanced(d)
+            b.end_pass()
+        }
+        assert GpuHost.submit(mut h, b, [OBJECT])?.draws == 4
+        assert h.draws()[0].shading == SHADE_DEFAULT && h.draws()[1].shading == SHADE_LOBES
+        assert h.draws()[2].shading == SHADE_DEFAULT && h.draws()[3].shading == SHADE_LOBES
+    }
+}

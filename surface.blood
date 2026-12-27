@@ -1,0 +1,441 @@
+/// Procedural material detail textures: `SURFACE_LAYERS` tileable RGBA8 layers the renderer
+/// samples with triplanar mapping for normal, bump and parallax occlusion mapping, and after
+/// them one layer that is a table: `SURFACE_ENV_BRDF`.
+///
+/// Texel encoding (all channels linear, not sRGB):
+/// - `R`, `G`: tangent-space normal `x` (along +U) and `y` (along +V), `n = (c - 128) / 127`;
+///   `z = sqrt(1 - x^2 - y^2)`. Mips hold box-filtered `xy`, so low mips shorten toward flat.
+/// - `B`: height, `0` deepest and `255` highest.
+/// - `A`: tone, `128` neutral; a shader multiplies albedo by `A / 128` (or a softened version).
+///
+/// Normals are the exact surface normals of the height field when its full `0..255` range
+/// spans `SURFACE_DEPTH[layer]` world units and one repeat covers `SURFACE_TILE[layer]`, so
+/// parallax mapping with that depth agrees with the shading.
+namespace gpu_host
+
+pub const SURFACE_SIZE: u32 = 256
+/// Layers of relief.
+pub const SURFACE_LAYERS: u32 = 8
+/// The layer after them: `env_brdf_lookup` of `ENV_BRDF_LUT`, which the scene shaders read
+/// from its largest mip. Texel `(x, y)` is at roughness `x / 255` and at cosine `(y / 255)^2`
+/// between the view and the normal, with the scale in `R` and the square root of the bias,
+/// which is small where it matters, in `G`.
+pub const SURFACE_ENV_BRDF: u32 = 8
+/// Layers of the texture array: the relief and the table.
+pub const SURFACE_ARRAY_LAYERS: u32 = 9
+pub const SURFACE_MIPS: u32 = 9
+
+pub const SURFACE_PLANKS: u32 = 0
+pub const SURFACE_GRAIN: u32 = 1
+pub const SURFACE_PLASTER: u32 = 2
+pub const SURFACE_STONE: u32 = 3
+pub const SURFACE_WEAVE: u32 = 4
+pub const SURFACE_LEATHER: u32 = 5
+pub const SURFACE_METAL: u32 = 6
+pub const SURFACE_PAPER: u32 = 7
+
+/// World units covered by one repeat of each layer along `(U, V)`.
+/// `SURFACE_PLANKS` is the face of one floorboard: U spans its width and V runs along its
+/// length.
+pub const SURFACE_TILE: [[f32; 2]; 8] = [
+    [0.95, 3.8],
+    [1.0, 1.0],
+    [4.0, 4.0],
+    [2.0, 2.0],
+    [0.25, 0.25],
+    [0.5, 0.5],
+    [0.5, 0.5],
+    [1.0, 1.0],
+]
+
+/// World-unit relief of each layer's full height range; the baked normals assume it.
+pub const SURFACE_DEPTH: [f32; 8] = [0.012, 0.01, 0.06, 0.04, 0.003, 0.005, 0.008, 0.005]
+
+priv const SURF_N: u64 = 256
+priv const SURF_MASK: u64 = 255
+priv const SURF_INV_N: f32 = 1.0 / 256.0
+/// Longest encoded normal `xy`, leaving room for per-channel rounding to stay inside the unit disc.
+priv const SURF_MAX_XY: f32 = 0.985
+
+/// Height in `[0, 1]` and signed tone in `[-1, 1]` (`0` neutral) of one texel.
+@derive(Copy) priv struct SurfaceTexel {
+    height: f32
+    tone: f32
+}
+
+priv struct SurfaceRow {
+    height: [f32; 256]
+    tone: [f32; 256]
+}
+
+/// Bytes of every mip of every layer, RGBA8.
+pub fn surface_texture_bytes() -> u64 {
+    let total: u64 = 0
+    for mip in 0..SURFACE_MIPS {
+        let side = (SURFACE_SIZE >> mip).to_u64()
+        total += side * side * 4 * SURFACE_ARRAY_LAYERS.to_u64()
+    }
+    total
+}
+
+/// Byte offset of `layer` at `mip` inside the buffer `write_surface_texture` fills.
+pub fn surface_mip_offset(mip: u32, layer: u32) -> u64 {
+    let at: u64 = 0
+    for m in 0..mip {
+        let side = (SURFACE_SIZE >> m).to_u64()
+        at += side * side * 4 * SURFACE_ARRAY_LAYERS.to_u64()
+    }
+    let side = (SURFACE_SIZE >> mip).to_u64()
+    at + layer.to_u64() * side * side * 4
+}
+
+@inline(always) priv fn surf_sat(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn surf_unorm(x: f32) -> u8 {
+    (surf_sat(x) * 255.0 + 0.5).to_u8()
+}
+
+@inline(always) priv fn surf_smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = surf_sat((x - lo) / (hi - lo))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Periodic Perlin noise with `px` by `py` lattice cells across the tile.
+@inline(always) priv fn surf_perlin(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    noise.periodic_perlin2(u * px.to_f32(), v * py.to_f32(), px, py, seed)
+}
+
+/// Periodic value noise: a third of the cost of `surf_perlin` and never zero on its lattice, but
+/// blockier, so it carries stretched streaks, grit, masks and domain warps rather than broad relief.
+@inline(always) priv fn surf_value(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    noise.periodic_value2(u * px.to_f32(), v * py.to_f32(), px, py, seed)
+}
+
+/// Octave-doubling periodic fBm starting at `px` by `py` cells, normalised by its amplitude sum.
+@inline(always) priv fn surf_fbm(u: f32, v: f32, px: i32, py: i32, octaves: u32, seed: u32) -> f32 {
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    let amp: f32 = 1.0
+    let fx = px
+    let fy = py
+    for i in 0..octaves {
+        sum += amp * surf_perlin(u, v, fx, fy, seed + i * 131)
+        norm += amp
+        amp *= 0.5
+        fx *= 2
+        fy *= 2
+    }
+    sum / norm
+}
+
+@inline(always) priv fn surf_worley(u: f32, v: f32, px: i32, py: i32, jitter: f32, seed: u32) -> noise.WorleyHit {
+    noise.periodic_worley2(u * px.to_f32(), v * py.to_f32(), px, py, jitter, seed)
+}
+
+/// Polynomial smooth minimum blending over `k`.
+@inline(always) priv fn surf_smin(a: f32, b: f32, k: f32) -> f32 {
+    let d = if a > b { a - b } else { b - a }
+    let h = if d < k { (k - d) / k } else { 0.0 }
+    (if a < b { a } else { b }) - h * h * k * 0.25
+}
+
+/// A board's knots, one large and one small: where along the layer each lies, unevenly, so
+/// that the knots of a board do not come at one interval, and its radius in world units.
+priv const PLANK_KNOTS: u32 = 2
+priv const PLANK_KNOT_V: [f32; 2] = [0.14, 0.49]
+priv const PLANK_KNOT_SIZE: [f32; 2] = [0.055, 0.026]
+/// The face of one floorboard: U across its width, V along its length. The channels between
+/// boards are not in the layer: the scene shaders cut them, `BoardRelief`.
+priv fn surface_planks(u: f32, v: f32) -> SurfaceTexel {
+    let push: f32 = 0.0
+    let knot_h: f32 = 0.0
+    let knot_tone: f32 = 0.0
+    for k in 0..PLANK_KNOTS {
+        let ku = 0.3 + 0.4 * noise.cell_hash01(k, 40)
+        let kv = PLANK_KNOT_V[k.to_u64()]
+        let size = PLANK_KNOT_SIZE[k.to_u64()]
+        let dx = (u - ku) * SURFACE_TILE[0][0]
+        let dv = v - kv
+        // Knots stretch along the grain; distances are in world units over the knot radius.
+        let dy = (dv - std.f32.round(dv)) * SURFACE_TILE[0][1] / 1.6
+        let r2 = (dx * dx + dy * dy) / (size * size)
+        if r2 < 30.0 {
+            let r = std.f32.sqrt(r2)
+            let fall = std.f32.exp(0.0 - r2 * 0.35)
+            let core = 1.0 - surf_smooth(0.65, 1.0, r)
+            push += 3.0 * fall
+            knot_tone -= 0.42 * core + 0.10 * fall - 0.08 * core * std.f32.sin(r * 11.0)
+            knot_h += 0.04 * std.f32.exp(0.0 - (r - 1.0) * (r - 1.0) * 7.0) - 0.05 * core
+        }
+    }
+    let wander = surf_fbm(u, v, 2, 2, 2, 101)
+    let phase = 8.0 * u + 4.5 * wander + push
+    let s = phase - std.f32.floor(phase)
+    let ring = s * s * s * (1.0 - surf_smooth(0.88, 1.0, s))
+    let streak = 0.30 * surf_value(u, v, 14, 2, 111) + 0.36 * surf_value(u + 0.02 * wander, v, 40, 3, 112) + 0.24 * surf_value(u, v, 64, 5, 113)
+    let along = surf_perlin(u, v, 1, 3, 114)
+    let side = 2.0 * u - 1.0
+    SurfaceTexel {
+        height: 0.3 + 2.5 * (0.03 * side * side + 0.07 * streak + 0.04 * ring + 0.03 * along + knot_h),
+        tone: 0.05 + 0.16 * streak - 0.22 * ring + 0.10 * along + knot_tone,
+    }
+}
+
+/// Fine furniture wood grain with fibres along V.
+priv fn surface_grain(u: f32, v: f32) -> SurfaceTexel {
+    let wave = surf_perlin(u, v, 3, 1, 201) + 0.4 * surf_perlin(u, v, 7, 2, 202)
+    let phase = 12.0 * u + 1.5 * wave
+    let s = phase - std.f32.floor(phase)
+    let ring = s * s * (1.0 - surf_smooth(0.85, 1.0, s))
+    let strand = surf_value(u, v, 24, 2, 211)
+    let fibre = 0.30 * strand + 0.42 * surf_value(u, v, 48, 3, 212) + 0.30 * surf_value(u, v, 80, 6, 213)
+    // Vessels are the peaks of a stretched lattice; sliding each column along V hides its rows.
+    let pore = surf_smooth(0.66, 0.96, surf_value(u, v + 0.08 * strand, 84, 15, 221))
+    SurfaceTexel {
+        height: 0.54 + 0.24 * fibre + 0.20 * ring - 0.30 * pore,
+        tone: 0.08 + 0.14 * fibre - 0.30 * ring - 0.30 * pore + 0.06 * wave,
+    }
+}
+
+/// Hand-trowelled lime plaster.
+priv fn surface_plaster(u: f32, v: f32) -> SurfaceTexel {
+    let swell = surf_fbm(u, v, 3, 3, 2, 301)
+    let lump = surf_fbm(u, v, 9, 9, 3, 302)
+    // Trowel passes: long shallow ridges whose direction drifts with a slow warp.
+    let drift_u = 0.045 * surf_value(u, v, 3, 3, 303)
+    let drift_v = 0.045 * surf_value(u, v, 3, 3, 304)
+    let pass = surf_perlin(u + drift_u, v + drift_v, 4, 11, 305) + 0.6 * surf_perlin(u - drift_v, v + drift_u, 13, 6, 306)
+    let ridge = 1.0 - std.f32.abs(pass) * 2.2
+    let trowel = if ridge > 0.0 { ridge * ridge } else { 0.0 }
+    let fine = 0.55 * surf_value(u, v, 68, 68, 307) + 0.45 * surf_value(u, v, 105, 105, 308)
+    // Nothing here is a mark the eye could find again in the next repeat along a wall: no
+    // pit and no crack, only swells and passes of the trowel that run into one another.
+    SurfaceTexel {
+        height: 0.50 + 0.30 * swell + 0.10 * lump + 0.055 * trowel + 0.050 * fine,
+        tone: 0.10 * swell + 0.06 * lump + 0.04 * trowel,
+    }
+}
+
+/// Rough stone or unglazed ceramic.
+priv fn surface_stone(u: f32, v: f32) -> SurfaceTexel {
+    let bend_u = 0.022 * surf_value(u, v, 9, 9, 401)
+    let bend_v = 0.022 * surf_value(u, v, 9, 9, 402)
+    let facet = surf_worley(u + bend_u, v + bend_v, 8, 8, 1.0, 403)
+    let lift = noise.cell_hash01(facet.cell_id, 1) - 0.5
+    let tilt = facet.dx * (noise.cell_hash01(facet.cell_id, 2) - 0.5) + facet.dy * (noise.cell_hash01(facet.cell_id, 3) - 0.5)
+    // Chipped planes keep their steps; a narrow border blends them so edges stay crisp without aliasing.
+    let inside = surf_smooth(0.0, 0.24, facet.edge)
+    let rough = surf_fbm(u, v, 5, 5, 5, 411)
+    let pocked = surf_smooth(-0.1, 0.35, surf_value(u, v, 4, 4, 422))
+    let pit = surf_smooth(0.60, 0.92, 0.6 * surf_value(u, v, 29, 29, 421) + 0.6 * surf_value(u + bend_v, v + bend_u, 19, 19, 423)) * pocked
+    let grit = 0.6 * surf_value(u, v, 64, 64, 431) + 0.36 * surf_value(u, v, 96, 96, 432)
+    SurfaceTexel {
+        height: 0.50 + (0.14 * lift + 0.62 * tilt) * inside - 0.02 * (1.0 - inside) + 0.44 * rough + 0.05 * grit - 0.26 * pit,
+        tone: 0.02 + 0.12 * lift * inside - 0.06 * (1.0 - inside) + 0.22 * rough + 0.06 * grit - 0.25 * pit,
+    }
+}
+
+priv const WEAVE_THREADS: u32 = 16
+
+/// Height and tone of one thread at a crossing: `across` is the signed offset from the
+/// thread's centre line and `along` the position along it, both in crossing units; `run` is
+/// the position along the whole thread in tile units, so integer multiples of it stay periodic.
+priv fn surf_thread(across: f32, along: f32, lift: f32, id: u32, run: f32) -> SurfaceTexel {
+    let width = 0.33 + 0.07 * noise.cell_hash01(id, 1) + 0.03 * std.f32.sin(std.f32.TAU * (run * 3.0 + noise.cell_hash01(id, 2)))
+    let c = across / width
+    if c * c >= 1.0 { return SurfaceTexel { height: 0.0, tone: -0.5 } }
+    let round = std.f32.sqrt(1.0 - c * c)
+    let rise = lift * std.f32.cos(std.f32.PI * (along - 0.5))
+    let twist = std.f32.sin(std.f32.TAU * (run * 48.0 + c * 0.45)) * round
+    SurfaceTexel {
+        height: 0.46 + 0.26 * rise + 0.34 * (round - 1.0) + 0.06 * twist,
+        tone: 0.10 * rise + 0.16 * (round - 1.0) + 0.07 * twist + 0.14 * (noise.cell_hash01(id, 3) - 0.5),
+    }
+}
+
+/// Plain-weave cloth: warp threads run along V, weft along U.
+priv fn surface_weave(u: f32, v: f32) -> SurfaceTexel {
+    let n = WEAVE_THREADS.to_f32()
+    let a = u * n
+    let b = v * n
+    let i = std.f32.floor(a)
+    let j = std.f32.floor(b)
+    let fx = a - i
+    let fy = b - j
+    let iu = i.to_u32() % WEAVE_THREADS
+    let ju = j.to_u32() % WEAVE_THREADS
+    let lift: f32 = if ((iu + ju) & 1) == 0 { 1.0 } else { -1.0 }
+    let warp = surf_thread(fx - 0.5, fy, lift, iu, v)
+    let weft = surf_thread(fy - 0.5, fx, 0.0 - lift, 64 + ju, u)
+    let top = if warp.height > weft.height { warp } else { weft }
+    let fuzz = 0.6 * surf_value(u, v, 48, 48, 501) + 0.42 * surf_value(u, v, 96, 96, 502)
+    SurfaceTexel {
+        height: 0.06 + top.height + 0.05 * fuzz,
+        tone: 0.03 + top.tone + 0.06 * fuzz,
+    }
+}
+
+/// Pebbled leather.
+priv fn surface_leather(u: f32, v: f32) -> SurfaceTexel {
+    let bend_u = 0.013 * surf_value(u, v, 9, 9, 601)
+    let bend_v = 0.013 * surf_value(u, v, 9, 9, 602)
+    let cell = surf_worley(u + bend_u, v + bend_v, 14, 14, 1.0, 603)
+    // A pebble is a rounded cap around its site, pinched to a crease where it meets its neighbours.
+    let cap = 1.0 - surf_sat(cell.f1 * cell.f1 * 0.9)
+    let pinch = surf_smooth(0.0, 0.30, cell.edge)
+    let dome = cap * pinch
+    let size = 0.70 + 0.30 * noise.cell_hash01(cell.cell_id, 1)
+    let fold = surf_worley(u + 2.5 * bend_u, v + 2.5 * bend_v, 4, 4, 1.0, 611)
+    let crease = 1.0 - surf_smooth(0.0, 0.09, fold.edge)
+    let swell = surf_fbm(u, v, 3, 3, 2, 621)
+    let fine = 0.6 * surf_value(u, v, 64, 64, 631)
+    SurfaceTexel {
+        height: 0.20 + 0.60 * dome * size + 0.18 * swell - 0.12 * crease + 0.035 * fine,
+        tone: 0.24 * (dome - 0.5) + 0.08 * swell - 0.10 * crease + 0.04 * fine,
+    }
+}
+
+/// Hand-hammered metal with fine brushed scratches along U.
+priv fn surface_metal(u: f32, v: f32) -> SurfaceTexel {
+    let big = surf_worley(u, v, 5, 5, 0.9, 701)
+    let small = surf_worley(u, v, 8, 8, 1.0, 702)
+    // Each blow leaves a spherical dent, so depth grows with the squared distance to its centre;
+    // neighbouring dents meet in soft ridges.
+    let a = surf_smin(big.f1 * big.f1, big.f2 * big.f2, 0.10) * 1.5
+    let b = surf_smin(small.f1 * small.f1, small.f2 * small.f2, 0.10) * 1.1 + 0.16
+    let dent = surf_smin(surf_smin(a, b, 0.16), 0.66, 0.16)
+    let brush = 0.6 * surf_value(u, v, 2, 64, 711) + 0.42 * surf_value(u, v, 5, 96, 712)
+    let line = surf_smooth(0.6, 0.85, surf_value(u, v, 3, 44, 713))
+    SurfaceTexel {
+        height: 0.22 + 1.0 * dent + 0.018 * brush - 0.05 * line,
+        tone: 0.20 * (dent - 0.2) + 0.04 * brush - 0.08 * line,
+    }
+}
+
+/// Parchment or cork: soft granules crossed by fine fibres.
+priv fn surface_paper(u: f32, v: f32) -> SurfaceTexel {
+    let cell = surf_worley(u, v, 22, 22, 1.0, 801)
+    let kind = noise.cell_hash01(cell.cell_id, 1)
+    let d = surf_sat(cell.edge / 0.5)
+    let grain = d * d * (3.0 - 2.0 * d) * (if kind < 0.10 { -0.9 } else { 0.3 + 0.7 * kind })
+    // Two unrelated lattices per fibre field keep the ridge lines off the noise grid.
+    let r1 = 1.0 - std.f32.abs(surf_perlin(u, v, 18, 11, 811) + 0.7 * surf_perlin(u, v, 13, 7, 813)) * 1.4
+    let r2 = 1.0 - std.f32.abs(surf_perlin(u, v, 9, 23, 812) + 0.7 * surf_perlin(u, v, 7, 15, 814)) * 1.4
+    let f1 = if r1 > 0.0 { r1 * r1 } else { 0.0 }
+    let f2 = if r2 > 0.0 { r2 * r2 } else { 0.0 }
+    let fibre = f1 * f1 * f1 + f2 * f2 * f2
+    let cockle = surf_fbm(u, v, 3, 3, 3, 821)
+    let fine = 0.6 * surf_value(u, v, 64, 64, 831) + 0.36 * surf_value(u, v, 40, 40, 832)
+    SurfaceTexel {
+        height: 0.36 + 0.28 * grain + 0.14 * fibre + 0.26 * cockle + 0.04 * fine,
+        tone: -0.06 + 0.12 * grain + 0.10 * fibre + 0.10 * cockle + 0.04 * fine,
+    }
+}
+
+priv fn surface_texel(layer: u32, u: f32, v: f32) -> SurfaceTexel {
+    match layer {
+        SURFACE_PLANKS => surface_planks(u, v),
+        SURFACE_GRAIN => surface_grain(u, v),
+        SURFACE_PLASTER => surface_plaster(u, v),
+        SURFACE_STONE => surface_stone(u, v),
+        SURFACE_WEAVE => surface_weave(u, v),
+        SURFACE_LEATHER => surface_leather(u, v),
+        SURFACE_METAL => surface_metal(u, v),
+        _ => surface_paper(u, v),
+    }
+}
+
+priv fn surface_fill_row(layer: u32, y: u64, mut row: SurfaceRow) {
+    let v = (y.to_f32() + 0.5) * SURF_INV_N
+    for x in 0..SURF_N {
+        let t = surface_texel(layer, (x.to_f32() + 0.5) * SURF_INV_N, v)
+        row.height[x] = surf_sat(t.height)
+        row.tone[x] = t.tone
+    }
+}
+
+priv fn surface_write_layer(layer: u32, mut out: [u8], base: u64) {
+    let tile = SURFACE_TILE[layer.to_u64()]
+    let depth = SURFACE_DEPTH[layer.to_u64()]
+    // Central difference over two texels, scaled to a world-space slope per axis.
+    let slope_u = depth * 0.5 * SURF_N.to_f32() / tile[0]
+    let slope_v = depth * 0.5 * SURF_N.to_f32() / tile[1]
+    let rows: [SurfaceRow; 3] = [
+        SurfaceRow { height: [0.0; 256], tone: [0.0; 256] },
+        SurfaceRow { height: [0.0; 256], tone: [0.0; 256] },
+        SurfaceRow { height: [0.0; 256], tone: [0.0; 256] },
+    ]
+    surface_fill_row(layer, SURF_MASK, mut rows[2])
+    surface_fill_row(layer, 0, mut rows[0])
+    for y in 0..SURF_N {
+        let below = (y + 2) % 3
+        let here = y % 3
+        let above = (y + 1) % 3
+        surface_fill_row(layer, (y + 1) & SURF_MASK, mut rows[above])
+        for x in 0..SURF_N {
+            let gx = (rows[here].height[(x + 1) & SURF_MASK] - rows[here].height[(x + SURF_MASK) & SURF_MASK]) * slope_u
+            let gy = (rows[above].height[x] - rows[below].height[x]) * slope_v
+            let inv = 1.0 / std.f32.sqrt(gx * gx + gy * gy + 1.0)
+            let nx = 0.0 - gx * inv
+            let ny = 0.0 - gy * inv
+            let len = std.f32.sqrt(nx * nx + ny * ny)
+            let fit = if len > SURF_MAX_XY { SURF_MAX_XY / len } else { 1.0 }
+            let at = base + (y * SURF_N + x) * 4
+            out[at] = (128.5 + 127.0 * nx * fit).to_u8()
+            out[at + 1] = (128.5 + 127.0 * ny * fit).to_u8()
+            out[at + 2] = surf_unorm(rows[here].height[x])
+            out[at + 3] = surf_unorm(0.5 + 0.5 * rows[here].tone[x])
+        }
+    }
+}
+
+priv fn surface_write_env_brdf(mut out: [u8], base: u64) {
+    let last = (SURF_N - 1).to_f32()
+    for y in 0..SURF_N {
+        let cosine = y.to_f32() / last
+        for x in 0..SURF_N {
+            let e = env_brdf_lookup(ENV_BRDF_LUT, x.to_f32() / last, cosine * cosine)
+            let at = base + (y * SURF_N + x) * 4
+            out[at] = surf_unorm(e.scale)
+            out[at + 1] = surf_unorm(std.f32.sqrt(surf_sat(e.bias)))
+            out[at + 2] = 0
+            out[at + 3] = 255
+        }
+    }
+}
+
+priv fn surface_write_mip(mut out: [u8], src: u64, dst: u64, side: u64) {
+    let wide = side * 2
+    for y in 0..side {
+        for x in 0..side {
+            let a = src + (y * 2 * wide + x * 2) * 4
+            let b = a + wide * 4
+            let at = dst + (y * side + x) * 4
+            for c in 0..4u64 {
+                let sum = out[a + c].to_u32() + out[a + 4 + c].to_u32() + out[b + c].to_u32() + out[b + 4 + c].to_u32()
+                out[at + c] = ((sum + 2) >> 2).to_u8()
+            }
+        }
+    }
+}
+
+/// Fills `out` mip-major: for each mip (largest first), all layers in order, each layer
+/// row-major RGBA8 with row 0 at `V = 0`.
+/// Returns false (writing nothing) when `out` is shorter than `surface_texture_bytes()`.
+@budget(max_heap_allocs: 0)
+pub fn write_surface_texture(mut out: [u8]) -> bool {
+    if out.len() < surface_texture_bytes() { return false }
+    for layer in 0..SURFACE_LAYERS {
+        surface_write_layer(layer, mut out, surface_mip_offset(0, layer))
+    }
+    surface_write_env_brdf(mut out, surface_mip_offset(0, SURFACE_ENV_BRDF))
+    for mip in 1..SURFACE_MIPS {
+        let side = (SURFACE_SIZE >> mip).to_u64()
+        for layer in 0..SURFACE_ARRAY_LAYERS {
+            surface_write_mip(mut out, surface_mip_offset(mip - 1, layer), surface_mip_offset(mip, layer), side)
+        }
+    }
+    true
+}

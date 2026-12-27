@@ -1,0 +1,137 @@
+/// How the scene shaders read `TEX_SURFACE`: the relief every textured material takes from its
+/// layer by projecting it along the axes of the object it is on, and the floorboards, whose
+/// relief is deep enough to be traced.
+namespace gpu_host
+
+/// How a surface takes its relief from a layer.
+@derive(Copy) pub struct ReliefTuning {
+    /// A face reads the projection along each of its object's axes in proportion to how far
+    /// that component of its unit normal exceeds this, so a face square to an axis reads one
+    /// projection and a slanted one blends two. Just below `1 / sqrt(3)`: no normal is left
+    /// without a projection, and three components pass it only within a degree of a cube's
+    /// diagonal, so the shaders read the two projections a face looks along most.
+    pub blend_floor: f32
+    /// How many times finer the second reading of a layer is than the first. Not a whole
+    /// number, so that the two never repeat together.
+    pub fine_scale: f32
+    /// Mip levels added to every reading in a temporal mode, which accumulates jittered
+    /// frames and so holds steady a level sharper than one frame could.
+    pub temporal_lod_bias: f32
+    /// Which run of chances the floorboards take: a whole number. The shaders hash a board's
+    /// number with it for where along the layer the board starts and whether it lies turned
+    /// side for side or end for end, so that no two boards side by side show the same grain
+    /// and a knot the layer holds lines up with nothing across the floor.
+    pub board_seed: f32
+}
+
+pub const RELIEF: ReliefTuning = ReliefTuning {
+    blend_floor: 0.572, fine_scale: 4.37, temporal_lod_bias: -0.5, board_seed: 11.0,
+}
+
+/// The mip levels `tuning` adds to every reading under `cfg`. A scene drawn smaller than the
+/// drawable reads the levels the drawable's pixels would, since the resolve rebuilds them.
+pub fn ReliefTuning.lod_bias(tuning: ReliefTuning, cfg: RenderConfig) -> f32 {
+    if !cfg.aa().temporal() { return 0.0 }
+    tuning.temporal_lod_bias + std.f32.log2(cfg.render_scale())
+}
+
+/// `SceneUniforms.relief`: `[blend_floor, fine_scale, footprint, board_seed]`, with
+/// `footprint` what the shaders multiply a reading's screen-space footprint by, `2 ^ lod_bias`.
+pub fn ReliefTuning.lanes(tuning: ReliefTuning, cfg: RenderConfig) -> [f32; 4] {
+    [tuning.blend_floor, tuning.fine_scale, std.f32.exp2(tuning.lod_bias(cfg)), tuning.board_seed]
+}
+
+/// Where a room's floorboards lie in the object space of its shell: boards run along Z and
+/// repeat every `pitch` along X from `origin`, with their faces at height `height`. Every
+/// board is `length` long, and the boards of row `n`, counted from `origin`, end at
+/// `start + (j + fract(n * stagger)) * length` for whole `j`. Use the same spacing in the mesh.
+@derive(Copy) pub struct Floorboards {
+    /// Object-space X of the middle of the gap beside a board.
+    pub origin: f32
+    /// Distance from one board to the next: its width and one gap. 0 for a floor without boards.
+    pub pitch: f32
+    /// Object-space Y of the boards' faces.
+    pub height: f32
+    /// How far from `height` a face may lie and still be a board's. What lies up to eight
+    /// times as far under the faces is what a mesh shows through the gap between two boards.
+    pub band: f32
+    /// Object-space Z the boards' ends are counted from.
+    pub start: f32
+    /// The length of a board. 0 for boards without ends.
+    pub length: f32
+    /// The share of a board's length that each row's ends lie further along than those of
+    /// the row before it.
+    pub stagger: f32
+}
+
+/// A floor without boards.
+pub const NO_FLOORBOARDS: Floorboards = Floorboards { origin: 0.0, pitch: 0.0, height: 0.0, band: 0.0, start: 0.0, length: 0.0, stagger: 0.0 }
+/// `SceneUniforms.boards` for it.
+pub const NO_BOARD_LANES: [[f32; 4]; 4] = [[0.0, 0.0, 0.0, -1.0], [0.0; 4], [0.0; 4], [0.0; 4]]
+
+/// The groove between two floorboards and how it is traced: parallax occlusion mapping of a
+/// channel whose shape is known, so a view ray is met with it exactly, in no steps. A ray that
+/// enters the channel's mouth meets its far wall or its bottom, the near lip hides what lies
+/// under it, and the light the shadow map shades reaches only as far in as the lip toward it
+/// lets it.
+@derive(Copy) pub struct BoardRelief {
+    /// Half the width of the channel between two boards, side by side or end to end, in
+    /// object units. Wider than the gap a mesh leaves, which shows what lies under the boards.
+    pub half_width: f32
+    /// How deep the channel is. 0 leaves its mouth a flat dark line where the mesh lies.
+    pub depth: f32
+    /// How far from the channel a board's face is rounded over toward it, and the slope of
+    /// the face where it meets the channel.
+    pub bevel: f32
+    pub bevel_slope: f32
+    /// How much of the room's light the channel's bottom loses, and its walls by as much as
+    /// they are deep: 0 none, 1 all of it.
+    pub cavity: f32
+    /// How many times lighter a board's face is painted than what a mesh shows under its
+    /// boards. The bottom of the channel is that much darker than the board it is cut in.
+    pub underlay: f32
+}
+
+pub const BOARD_RELIEF: BoardRelief = BoardRelief {
+    half_width: 0.022, depth: 0.035, bevel: 0.035, bevel_slope: 0.7, cavity: 0.48, underlay: 3.25,
+}
+
+/// `relief` without the trace: a channel of no depth, which is a dark line in the plane of
+/// the boards' faces with no wall, no parallax and no shadow from a board's edge. The boards
+/// keep their normals and the shade of their grooves.
+pub fn BoardRelief.untraced(relief: BoardRelief) -> BoardRelief {
+    let out = relief
+    out.depth = 0.0
+    out
+}
+
+/// `relief` for boards whose material is `Material.flat`: untraced, with no bevel, and no
+/// groove takes any of the room's light.
+pub fn BoardRelief.flat(relief: BoardRelief) -> BoardRelief {
+    let out = relief.untraced()
+    out.bevel_slope = 0.0
+    out.cavity = 0.0
+    out
+}
+
+/// Writes `boards` and how they are traced to `SceneUniforms.boards`:
+/// `[origin, 1 / pitch, height, band]`, then `[depth, bevel, repeats, slope]`, with `repeats`
+/// the repeats of the boards' layer per unit along a board and `slope` what its slopes across
+/// a board are multiplied by, since a board of another width than `SURFACE_TILE` draws
+/// stretches the layer. Then `[start, 1 / length, stagger, underlay]`, with 0 for the inverse
+/// of no length, and `[half_width, bevel_slope, cavity, layer]`. No boards leaves `band` at
+/// -1, which no face lies within.
+pub fn SceneUniforms.set_floorboards(mut scene: SceneUniforms, boards: Floorboards, relief: BoardRelief) {
+    let layer = SURFACE_PLANKS.to_u64()
+    if boards.pitch <= 0.0 {
+        scene.boards = NO_BOARD_LANES
+        return
+    }
+    let per_length: f32 = if boards.length > 0.0 { 1.0 / boards.length } else { 0.0 }
+    scene.boards = [
+        [boards.origin, 1.0 / boards.pitch, boards.height, boards.band],
+        [relief.depth, relief.bevel, 1.0 / SURFACE_TILE[layer][1], SURFACE_TILE[layer][0] / boards.pitch],
+        [boards.start, per_length, boards.stagger, relief.underlay],
+        [relief.half_width, relief.bevel_slope, relief.cavity, SURFACE_PLANKS.to_f32()],
+    ]
+}

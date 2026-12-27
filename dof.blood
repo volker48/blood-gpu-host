@@ -1,0 +1,131 @@
+/// Depth of field: how far from the plane in focus a surface may lie before it blurs, and
+/// the draws that blur it.
+namespace gpu_host
+
+/// The stages of `PostProgram.DofBlur`, as lane 0 x of its parameters.
+pub const DOF_STAGE_PREP: f32 = 0.0
+pub const DOF_STAGE_GATHER: f32 = 1.0
+pub const DOF_STAGE_SMOOTH: f32 = 2.0
+
+/// The most post draws `emit_dof` appends.
+pub const DOF_DRAWS: u32 = 3
+
+/// A lens focused on a plane, which need not face the camera: a lens tilted as a view
+/// camera's is keeps a plane of the world in focus from wherever it looks. Lengths across
+/// the picture are radii in pixels of `T_DOF_A`, each of which covers two of the drawable's
+/// each way.
+@derive(Copy) pub struct Focus {
+    /// The plane in focus. A surface at view depth `d` seen at `(u, v)` of the view, from
+    /// its top left, lies `d * (plane[0] * u + plane[1] * v + plane[2]) + plane[3]` beyond
+    /// it. `[0, 0, 1, -f]` is the plane facing the camera at depth `f`.
+    pub plane: [f32; 4]
+    /// How far either side of the plane a surface stays perfectly sharp.
+    pub band: f32
+    /// The blur radius of a surface whose depth past the band equals its whole depth. 0
+    /// closes the aperture: nothing blurs and no draw is made.
+    pub aperture: f32
+    /// The largest blur radius.
+    pub max_coc: f32
+    /// Fraction of the capped radius used in front of the focal plane, from 0 to 1.
+    /// Scaling after the cap keeps even the closest objects readable.
+    pub near: f32
+    /// Samples the gather takes of the disc of radius `max_coc` about each pixel.
+    pub taps: u32
+    /// Whether a 3 x 3 tent goes over the gathered picture, which hides how thinly a wide
+    /// disc was sampled.
+    pub smooth: bool
+    /// The blur radius from which the blurred picture replaces the sharp one outright.
+    pub blend: f32
+}
+
+/// A lens that blurs nothing.
+pub const FOCUS_CLOSED: Focus = Focus {
+    plane: [0.0, 0.0, 1.0, -1.0], band: 0.0, aperture: 0.0, max_coc: 0.0, near: 1.0, taps: 0, smooth: false, blend: 1.0,
+}
+
+/// The plane of the world at `z = plane_z` as `Focus.plane` takes it, for a camera with the
+/// column-major `view` and unjittered `projection` matrices whose eye stands at world z
+/// `eye_z`. Beyond the plane is away from the eye.
+pub fn focal_plane(view: [f32; 16], projection: [f32; 16], eye_z: f32, plane_z: f32) -> [f32; 4] {
+    // The world z of the view's right, up and backward axes.
+    let right = view[8]
+    let up = view[9]
+    let back = view[10]
+    [
+        -2.0 * right / projection[0],
+        2.0 * up / projection[5],
+        back - right * (projection[8] - 1.0) / projection[0] - up * (projection[9] + 1.0) / projection[5],
+        plane_z - eye_z,
+    ]
+}
+
+/// Whether anything can blur.
+pub fn Focus.open(f: Focus) -> bool {
+    f.aperture > 0.0 && f.max_coc > 0.0 && f.taps > 0
+}
+
+/// How far beyond the plane in focus a surface at view depth `depth` seen at `(u, v)` of
+/// the view lies, negative when it is nearer.
+pub fn Focus.beyond(f: Focus, depth: f32, u: f32, v: f32) -> f32 {
+    depth * (f.plane[0] * u + f.plane[1] * v + f.plane[2]) + f.plane[3]
+}
+
+/// The circle of confusion of a surface at view depth `depth` seen at `(u, v)` of the
+/// view: its blur radius, negative when the surface is nearer than the plane in focus. The
+/// DofBlur program's `cocOf` is the same.
+pub fn Focus.coc(f: Focus, depth: f32, u: f32, v: f32) -> f32 {
+    let off = f.beyond(depth, u, v)
+    let side = if off < 0.0 { f.near } else { 1.0 }
+    let past = std.f32.max(off.abs() - f.band, 0.0)
+    let radius = side * std.f32.min(f.aperture * past / std.f32.max(depth, 1.0e-3), f.max_coc)
+    if off < 0.0 { -radius } else { radius }
+}
+
+/// The target the composite reads the blurred picture from once `emit_dof` has run.
+pub fn Focus.result(f: Focus) -> u32 {
+    if f.smooth { T_DOF_A } else { T_DOF_B }
+}
+
+/// Appends the depth of field of `color`, the resolved frame at the drawable's size, and
+/// writes nothing for a closed aperture. The first draw halves the frame into `T_DOF_A`
+/// with each pixel's circle of confusion in alpha, from the view depth `color` keeps in
+/// its alpha when `depth_in_alpha`, as a temporal mode's history does, and from
+/// `T_SCENE_Z` otherwise. Clear surfaces leave coverage in `T_SCENE` alpha instead of
+/// writing depth. The largest coverage in each tile pulls reflective edges into
+/// focus while the background stays blurred through clear panes.
+/// The second gathers each pixel's disc into `T_DOF_B`, and the
+/// third, for a lens that asks for it, smooths that back into `T_DOF_A`. The picture is
+/// then in `focus.result()`, with the blur radius that reached each pixel in alpha.
+/// Returns false, writing nothing, without room for every draw the lens asks for.
+pub fn emit_dof(
+    cfg: RenderConfig
+    color: u32
+    depth_in_alpha: bool
+    focus: Focus
+    mut out_cmds: [GpuCmd]
+    mut out_post: [PostParams]
+    mut cmd_len: u64
+    mut post_len: u64
+) -> bool {
+    if !focus.open() { return true }
+    let draws: u64 = if focus.smooth { 3 } else { 2 }
+    if !post_room(draws, out_cmds, out_post, cmd_len, post_len) { return false }
+    let full = cfg.target(color)
+    let half = cfg.target(T_DOF_A)
+    let prep = PostParams.zeroed()
+    prep.v[0] = [DOF_STAGE_PREP, if depth_in_alpha { 1.0 } else { 0.0 }, 1.0 / full.width.to_f32(), 1.0 / full.height.to_f32()]
+    prep.v[1] = [focus.band, focus.aperture, focus.max_coc, focus.near]
+    prep.v[2] = focus.plane
+    let prep_sources = post_sources(color, if depth_in_alpha { T_SCENE } else { T_SCENE_Z }, T_NONE, T_NONE)
+    assert emit_post(.DofBlur, T_DOF_A, prep_sources, POST_BLEND_REPLACE, prep, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+    let texel: [f32; 2] = [1.0 / half.width.to_f32(), 1.0 / half.height.to_f32()]
+    let gather = PostParams.zeroed()
+    gather.v[0] = [DOF_STAGE_GATHER, focus.taps.to_f32(), texel[0], texel[1]]
+    gather.v[1] = [0.0, 0.0, 0.0, focus.max_coc]
+    assert emit_post(.DofBlur, T_DOF_B, post_sources(T_DOF_A, T_NONE, T_NONE, T_NONE), POST_BLEND_REPLACE, gather, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+    if !focus.smooth { return true }
+    let smooth = PostParams.zeroed()
+    smooth.v[0] = [DOF_STAGE_SMOOTH, 0.0, texel[0], texel[1]]
+    assert emit_post(.DofBlur, T_DOF_A, post_sources(T_DOF_B, T_NONE, T_NONE, T_NONE), POST_BLEND_REPLACE, smooth, mut out_cmds, mut out_post, mut cmd_len, mut post_len)
+    true
+}

@@ -1,0 +1,254 @@
+namespace gpu_host
+
+pub const SHADOW_SIZE: u32 = 1024
+pub const RECEIVE_SHADOW: u32 = 1
+/// A unit-diameter particle sphere. Tint W gives world units per pixel at unit depth.
+pub const PARTICLE_SPHERE: u32 = 2
+
+/// Decoded model vertex. RGB is sRGB. Byte 3 holds the finish in bits 0..4 and tint enable in bit 5.
+/// On wire sides, normal length gives half a face width and bits 5..7 the signed tube axis.
+@repr(C) @derive(Copy) pub struct Vertex {
+    pub position: [f32; 3]
+    pub normal: [f32; 3]
+    pub rgba: [u8; 4]
+}
+
+/// Which pass draws an instance. A `Mote` is see-through like a `Clear` surface, and moves
+/// on its own while the view rests.
+@repr(u32) @derive(Copy, Eq) pub enum Layer {
+    Opaque
+    Clear
+    Flame
+    Mote
+}
+
+/// Column-major affine transform and linear tint. For wires, X and Y are filter widths
+/// across strands and uprights, Z is the panel normal's Y/Z slope, and W the world width
+/// of a pixel at unit depth, zero for hardware coverage or the mirror.
+@repr(C) pub struct InstanceData {
+    pub transform: [f32; 16]
+    pub tint: [f32; 4]
+    pub flags: u32
+    pub layer: Layer
+}
+
+/// Matrices are column-major. view_proj targets 0..1 depth. shadow_matrix maps
+/// world space to biased 0..1 XYZ with Y up.
+/// Light vectors reserve their fourth lane for GPU uniform alignment.
+///
+/// Indirect light comes from two volume textures of L1 probes. The dynamic layer
+/// (`TEX_GI_DYN_*`) takes `uvw = t * gi_dyn_scale + gi_dyn_bias` with
+/// `t = (p - gi_origin) * gi_inv_extent` running 0..1 across its probes, and fades out as `t`
+/// leaves that range. The baked volume (`TEX_GI_*`) takes
+/// `uvw = (p - gi_bake_origin) * gi_bake_inv_extent`. Both put every probe on a texel
+/// centre. `gi_origin[3]` and `gi_bake_origin[3]` scale the two layers.
+/// `gi_bake_inv_extent[3]` sets how far the rear edge of the bake fades to its own
+/// luminance. `gi_inv_extent[3]` sets the strength of indirect picture light in recesses.
+/// `gi_open` is `[L0, L1x, L1y, L1z]` of the green a baked probe holds where nothing blocks
+/// the studio and the sky, which reflections compare the baked volume against: they see the
+/// studio by the share `(L0 + L1 . R) / (gi_open.L0 + gi_open.L1 . R)` of it the volume holds
+/// along their direction `R`. Its `L0` is above the length of its `L1`, so that the share is
+/// defined along every direction. Uniforms without a baked volume hold `GI_OPEN_UNLIT`.
+///
+/// `contact_ao` holds `contact_meta[0]` occluders as `[x, base_y, z, 1 / radius^2]` or as
+/// `floor_contact` with a negative last lane. They are grouped
+/// by the slab of height `1 / contact_slab[1]` their base is in, counted up from
+/// `contact_slab[0]`. Lane `b % 4` of `contact_bins[b / 4]` is `first | end << 8`: the
+/// range of occluders whose base lies in slab `b` or the one above it.
+///
+/// `picture_color` is the radiance of the two picture lights at `picture_pos`, and its
+/// fourth lane is 1 while they are lit and 0 otherwise. Light 0 lights what lies at x < 0
+/// and light 1 the rest. The boxes from `picture_blocker_min[i]` to `picture_blocker_max[i]`
+/// are the furniture the lights hang over: a point outside them is lit only as far as the
+/// way to its light misses both, and a point inside one is lit, since they stand open
+/// toward their lights. `picture_reach`, `picture_aim` and `picture_cone` carry a
+/// `PictureWash`: how far across and up the room the lights reach, where they point and how
+/// wide, and how they fall off.
+///
+/// `specular` is a `SpecularTuning` and `materials` the `material_table`, which a vertex
+/// enters at `set * FINISH_COUNT + finish` with the set from its instance's flags. `relief`
+/// is a `ReliefTuning` under the frame's `RenderConfig`, and `boards` the room's
+/// `Floorboards` with how they are traced, from `set_floorboards`.
+///
+/// `mirror_view_proj` and `mirror` are how the floor reads the room's mirror image in
+/// `T_REFLECT`, from `set_mirror`, or what the pass that draws the image needs, from
+/// `mirrored`. All zero for a frame without reflections.
+@repr(C) @align(16) pub struct SceneUniforms {
+    pub view_proj: [f32; 16]
+    pub shadow_matrix: [f32; 16]
+    pub camera_pos: [f32; 3]
+    pub dark: f32
+    pub key_dir: [f32; 4]
+    pub key_color: [f32; 4]
+    pub moon_dir: [f32; 4]
+    pub moon_color: [f32; 4]
+    pub sky_color: [f32; 4]
+    pub ground_color: [f32; 4]
+    pub ambient_color: [f32; 4]
+    pub env_intensity: f32
+    pub shadow_texel: f32
+    pub has_shadow: u32
+    pub candle_count: u32
+    pub candle_pos: [[f32; 4]; 6]
+    pub candle_color: [[f32; 4]; 6]
+    pub gi_origin: [f32; 4]
+    pub gi_inv_extent: [f32; 4]
+    pub gi_dyn_scale: [f32; 4]
+    pub gi_dyn_bias: [f32; 4]
+    pub gi_bake_origin: [f32; 4]
+    pub gi_bake_inv_extent: [f32; 4]
+    pub gi_open: [f32; 4]
+    pub contact_meta: [u32; 4]
+    pub contact_slab: [f32; 4]
+    pub contact_bins: [[u32; 4]; 4]
+    pub contact_ao: [[f32; 4]; 32]
+    pub picture_color: [f32; 4]
+    pub picture_pos: [[f32; 4]; 2]
+    pub picture_blocker_min: [[f32; 4]; 2]
+    pub picture_blocker_max: [[f32; 4]; 2]
+    pub picture_reach: [f32; 4]
+    pub picture_aim: [f32; 4]
+    pub picture_cone: [f32; 4]
+    pub specular: [[f32; 4]; 2]
+    pub materials: [Material; 100]
+    pub relief: [f32; 4]
+    pub boards: [[f32; 4]; 4]
+    pub mirror_view_proj: [f32; 16]
+    pub mirror: [[f32; 4]; 4]
+}
+
+@export("gpu_vertex_size") pub fn vertex_size() -> u32 { std.mem.size_of<Vertex>().to_u32() }
+@export("gpu_instance_size") pub fn instance_size() -> u32 { std.mem.size_of<InstanceData>().to_u32() }
+@export("gpu_uniform_size") pub fn uniform_size() -> u32 { std.mem.size_of<SceneUniforms>().to_u32() }
+
+pub const IDENTITY: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+]
+
+priv fn radiance(rgb: [f32; 3], intensity: f32) -> [f32; 4] {
+    [rgb[0] * intensity, rgb[1] * intensity, rgb[2] * intensity, 0.0]
+}
+
+/// `SceneUniforms.gi_open` without a baked volume: a unit of light from every side. The
+/// volume, scaled to nothing, holds none of it, so no reflection sees the studio, as no
+/// surface is lit by it.
+pub const GI_OPEN_UNLIT: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+
+/// Shares of the single shadow map applied to key and moon light respectively.
+/// The map changes projection at dusk's midpoint. Its contribution reaches
+/// zero with zero slope there, so neither light inherits the other's shadow.
+pub fn shadow_weights(dark: f32) -> [f32; 2] {
+    let t = std.f32.min((dark - 0.5).abs() / 0.30, 1.0)
+    let weight = t * t * (3.0 - 2.0 * t)
+    if dark < 0.5 { [weight, 0.0] } else { [0.0, weight] }
+}
+
+/// Stage lighting at dark in 0..1 with identity matrices, no active shadows, candles,
+/// picture lights, contact occluders, floorboards or reflections, the dynamic probe grid
+/// placed, no baked volume and the relief read as a single frame holds it.
+/// Supply the camera, the lights of the scene's items and furniture and the baked volume's
+/// placement separately.
+pub fn SceneUniforms.storybook_raw(dark: f32) -> SceneUniforms {
+    let sky: [f32; 3] = [1.0, 0.81484657, 0.64447968]
+    let night: [f32; 3] = [0.21223076, 0.26225066, 1.0]
+    for i in 0..sky.len() {
+        sky[i] += (night[i] - sky[i]) * dark
+    }
+    let intensity: f32 = 0.75 - 0.62 * dark
+    let grid = gi_texture_box([GI_GRID_X.to_u32(), GI_GRID_Y.to_u32(), GI_GRID_Z.to_u32()], GI_ORIGIN, GI_EXTENT)
+    let scale: [f32; 4] = [0.0; 4]
+    let bias: [f32; 4] = [0.0; 4]
+    for axis in 0..3 {
+        // uvw = (p - box origin) * box inverse extent, rewritten in terms of t.
+        scale[axis] = GI_EXTENT[axis] * grid.inv_extent[axis]
+        bias[axis] = (GI_ORIGIN[axis] - grid.origin[axis]) * grid.inv_extent[axis]
+    }
+    let shadow = shadow_weights(dark)
+    let key = radiance([1.0, 0.85499261, 0.70837578], 2.7 - 2.64 * dark)
+    let moon = radiance([0.27467731, 0.39157248, 1.0], 0.35 + 0.40 * dark)
+    key[3] = shadow[0]
+    moon[3] = shadow[1]
+    SceneUniforms {
+        view_proj: IDENTITY, shadow_matrix: IDENTITY, camera_pos: [0.0; 3], dark,
+        key_dir: [-0.33140017, 0.49236596, 0.80482898, 0.0],
+        key_color: key,
+        moon_dir: [-0.72199487, 0.61885275, 0.30942637, 0.0],
+        moon_color: moon,
+        sky_color: radiance(sky, intensity),
+        ground_color: radiance([0.14702727, 0.06847817, 0.11193243], intensity),
+        ambient_color: radiance([1.0, 0.69387176, 0.52711513], 0.12 - 0.07 * dark),
+        env_intensity: 0.62 - 0.49 * dark,
+        shadow_texel: 1.0 / SHADOW_SIZE.to_f32(), has_shadow: 0, candle_count: 0,
+        candle_pos: [[0.0; 4]; 6], candle_color: [[0.0; 4]; 6],
+        gi_origin: [GI_ORIGIN[0], GI_ORIGIN[1], GI_ORIGIN[2], 1.0],
+        gi_inv_extent: [1.0 / GI_EXTENT[0], 1.0 / GI_EXTENT[1], 1.0 / GI_EXTENT[2], 0.0],
+        gi_dyn_scale: scale, gi_dyn_bias: bias,
+        gi_bake_origin: [0.0; 4], gi_bake_inv_extent: [0.0; 4], gi_open: GI_OPEN_UNLIT,
+        contact_meta: [0; 4],
+        contact_slab: [CONTACT_SLAB_BOTTOM, 1.0 / CONTACT_SLAB_HEIGHT, 0.0, 0.0],
+        contact_bins: [[0; 4]; 4],
+        contact_ao: [[0.0; 4]; 32],
+        picture_color: [0.0; 4],
+        picture_pos: [[0.0; 4]; 2],
+        picture_blocker_min: [[0.0; 4]; 2],
+        picture_blocker_max: [[0.0; 4]; 2],
+        picture_reach: [0.0; 4],
+        picture_aim: [0.0; 4],
+        picture_cone: [0.0; 4],
+        specular: SPECULAR.lanes(),
+        materials: material_table(),
+        relief: RELIEF.lanes(RenderConfig.new()),
+        boards: NO_BOARD_LANES,
+        mirror_view_proj: IDENTITY,
+        mirror: NO_MIRROR_LANES,
+    }
+}
+
+/// How the two picture lights wash the room they hang in.
+@derive(Copy) pub struct PictureWash {
+    /// The distance from x = 0 up to which the lights reach in full, and the one from which
+    /// they do not reach at all.
+    pub across: [f32; 2]
+    /// The same for height.
+    pub up: [f32; 2]
+    /// Unit direction the lights point.
+    pub aim: [f32; 3]
+    /// The cosine of the angle from `aim` at which a light begins to show, and the one at
+    /// which it shows in full.
+    pub cone: [f32; 2]
+    /// A light dims as 1 / (1 + falloff * distance squared).
+    pub falloff: f32
+    /// The share of a light that a surface facing across it still takes, 0 to 1.
+    pub wrap: f32
+}
+
+/// Lights the two picture lights with `radiance`. `lights[i]` is where light `i` hangs and
+/// `blockers[i]` the `[min, max]` corners of the furniture under it.
+pub fn SceneUniforms.set_picture_lights(
+    mut scene: SceneUniforms
+    radiance: [f32; 3]
+    lights: [[f32; 3]; 2]
+    blockers: [[[f32; 3]; 2]; 2]
+    wash: PictureWash
+) {
+    scene.picture_color = [radiance[0], radiance[1], radiance[2], 1.0]
+    scene.picture_reach = [wash.across[0], wash.across[1], wash.up[0], wash.up[1]]
+    scene.picture_aim = [wash.aim[0], wash.aim[1], wash.aim[2], wash.falloff]
+    scene.picture_cone = [wash.cone[0], wash.cone[1], wash.wrap, 0.0]
+    for i in 0..2 {
+        scene.picture_pos[i] = [lights[i][0], lights[i][1], lights[i][2], 0.0]
+        scene.picture_blocker_min[i] = [blockers[i][0][0], blockers[i][0][1], blockers[i][0][2], 0.0]
+        scene.picture_blocker_max[i] = [blockers[i][1][0], blockers[i][1][1], blockers[i][1][2], 0.0]
+    }
+}
+
+/// Initialize one host-owned, 16-byte-aligned block. Return zero and leave it
+/// untouched if the requested lighting fraction is outside the day/night range.
+@export("gpu_storybook_uniforms") pub fn storybook_uniforms(mut scene: SceneUniforms, dark: f32) -> u32 {
+    if !(dark >= 0.0 && dark <= 1.0) { return 0 }
+    scene = SceneUniforms.storybook_raw(dark)
+    1
+}
