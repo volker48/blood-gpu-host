@@ -54,6 +54,7 @@ float4 shade(Surface s, bool front, bool isClear, float shadow, GiVolumes vol, S
         const auto dx = float3(dot(rx, worldDx), dot(ry, worldDx), dot(rz, worldDx)) * scene.relief.z;
         const auto dy = float3(dot(rx, worldDy), dot(ry, worldDy), dot(rz, worldDy)) * scene.relief.z;
         Relief relief;
+        const auto Vo = float3(dot(rx, V), dot(ry, V), dot(rz, V)) * unit;
         // The vertical edges of a box plank can show right up to the
         // face plane. Trace those slivers too, including the top of a T.
         const auto floorY = scene.boards[0].z;
@@ -62,11 +63,10 @@ float4 shade(Surface s, bool front, bool isClear, float shadow, GiVolumes vol, S
         isBoard = shadeBoards && mat.detail.w == 3.0 && !stands
             && o.y > floorY - 8.0 * band && (o.y <= floorY || (n.y > 0.9 && o.y < floorY + band));
         if (isBoard) {
-            const auto Vo = float3(dot(rx, V), dot(ry, V), dot(rz, V)) * unit;
             const auto Lo = float3(dot(rx, toShadowLight), dot(ry, toShadowLight), dot(rz, toShadowLight)) * unit;
             relief = boardRelief(maps, o, n, Vo, Lo, dx, dy, mat.relief.w, sunk && n.y > 0.9, scene);
         } else {
-            relief = triplanar(maps, o, n, dx, dy, mat.relief, mat.detail.z, scene);
+            relief = triplanar(maps, o, n, Vo, dx, dy, mat.relief, mat.detail.z, scene);
         }
         const auto bend = relief.bend * (unit * mat.relief.w);
         N = normalize(Ng + bend.x * rx + bend.y * ry + bend.z * rz);

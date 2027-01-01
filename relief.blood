@@ -135,3 +135,14 @@ pub fn SceneUniforms.set_floorboards(mut scene: SceneUniforms, boards: Floorboar
         [relief.half_width, relief.bevel_slope, relief.cavity, SURFACE_PLANKS.to_f32()],
     ]
 }
+
+/// Opt into height-field tracing for the grain and leather layers. Set this after
+/// assigning the specular tuning, whose two spare components carry the UV depths.
+/// The floorboard channel trace is independent. Both tiles are square and scaling
+/// a tile scales its depth too, so the ratio is the same for every material size.
+pub fn SceneUniforms.set_surface_parallax(mut scene: SceneUniforms, enabled: bool) {
+    let grain = SURFACE_GRAIN.to_u64()
+    let leather = SURFACE_LEATHER.to_u64()
+    scene.specular[1][2] = if enabled { SURFACE_DEPTH[grain] / SURFACE_TILE[grain][0] } else { 0.0 }
+    scene.specular[1][3] = if enabled { SURFACE_DEPTH[leather] / SURFACE_TILE[leather][0] } else { 0.0 }
+}

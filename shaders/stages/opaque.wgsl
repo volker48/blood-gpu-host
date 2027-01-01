@@ -54,6 +54,7 @@ fn shade(s: Surface, front: bool, isClear: bool, mapShadow: f32) -> vec4f {
         let dx = vec3f(dot(rx, worldDx), dot(ry, worldDx), dot(rz, worldDx)) * scene.relief.z;
         let dy = vec3f(dot(rx, worldDy), dot(ry, worldDy), dot(rz, worldDy)) * scene.relief.z;
         var relief: Relief;
+        let Vo = vec3f(dot(rx, V), dot(ry, V), dot(rz, V)) * unit;
         // The vertical edges of a box plank can show right up to the
         // face plane. Trace those slivers too, including the top of a T.
         let floorY = scene.boards[0].z;
@@ -62,11 +63,10 @@ fn shade(s: Surface, front: bool, isClear: bool, mapShadow: f32) -> vec4f {
         isBoard = shadeBoards && mat.detail.w == 3.0 && !stands
             && o.y > floorY - 8.0 * band && (o.y <= floorY || (n.y > 0.9 && o.y < floorY + band));
         if isBoard {
-            let Vo = vec3f(dot(rx, V), dot(ry, V), dot(rz, V)) * unit;
             let Lo = vec3f(dot(rx, toShadowLight), dot(ry, toShadowLight), dot(rz, toShadowLight)) * unit;
             relief = boardRelief(o, n, Vo, Lo, dx, dy, mat.relief.w, sunk && n.y > 0.9);
         } else {
-            relief = triplanar(o, n, dx, dy, mat.relief, mat.detail.z);
+            relief = triplanar(o, n, Vo, dx, dy, mat.relief, mat.detail.z);
         }
         let bend = relief.bend * (unit * mat.relief.w);
         N = normalize(Ng + bend.x * rx + bend.y * ry + bend.z * rz);

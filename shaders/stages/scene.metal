@@ -76,7 +76,7 @@ struct SceneUniforms {
     // room cube and above which the light around it, z that light's gain, w the least alpha of
     // a light's highlight. [1]: x the radiance, per unit of a lobe's alpha squared, under
     // which a light gives no highlight, y the roughness from which a surface without a coat
-    // takes none at all.
+    // takes none at all. z and w hold the UV depths of grain and leather.
     float4 specular[2];
     // gpu_host.material_table: row = material set * 20 + finish.
     Material materials[100];

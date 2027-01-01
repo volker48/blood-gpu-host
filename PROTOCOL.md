@@ -353,7 +353,12 @@ alignment. Use the CPU array index to select the source block.
   highlight from that radiance times the lobe's alpha squared. Its y is
   `matte_above`: a surface without a clear coat whose material is at least
   that rough has no lobe of its own, and its diffuse layer returns the lobe's
-  share of the light. `materials` at
+  share of the light. `SceneUniforms.set_surface_parallax(true)` writes
+  grain and leather depths in tile units to z and w after specular tuning.
+  Both default to zero. The dominant projection traces the first visible
+  height, fading to normal mapping for subpixel travel and where projections
+  exchange dominance. This is independent of the floorboard trace.
+  `materials` at
   1376 holds the 100 rows of `material_table()`, 96 bytes each.
 - `relief` at 10976 is `ReliefTuning.lanes(cfg)`: the share of a unit normal
   past which an object axis' projection weighs in, how many times finer a

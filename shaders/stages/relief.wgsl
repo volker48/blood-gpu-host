@@ -33,13 +33,31 @@ fn fromAxis(t: vec2f, axis: i32) -> vec3f {
     return select(select(vec3f(t.y, t.x, 0.0), vec3f(t.y, 0.0, t.x), axis == 1), vec3f(0.0, t.x, t.y), axis == 0);
 }
 
+// The mesh is the top of the height field. March from there to the first
+// crossing, interpolating the signed gaps on either side. Explicit gradients
+// keep all samples on the same mip even when neighbouring rays stop early.
+fn traceHeight(uv: vec2f, ray: vec2f, layer: f32, dx: vec2f, dy: vec2f) -> vec2f {
+    var gap = 1.0 - readRelief(uv, layer, dx, dy).z;
+    if gap <= 0.0 { return uv; }
+    for (var i = 1; i <= 6; i++) {
+        let depth = f32(i) / 6.0;
+        let nextGap = 1.0 - readRelief(uv + ray * depth, layer, dx, dy).z - depth;
+        if nextGap <= 0.0 {
+            let fraction = gap / (gap - nextGap);
+            return uv + ray * ((f32(i - 1) + fraction) / 6.0);
+        }
+        gap = nextGap;
+    }
+    return uv + ray;
+}
+
 // The relief of a layer projected along the object's axes onto a surface at object-space `o`
 // with unit normal `n`. `dx` and `dy` are the change of `o` across a pixel. An axis weighs in
 // by how far the normal's share along it passes scene.relief.x, which at most two axes do, so
 // the two the surface faces most are read. `lane` is the material's relief lane and `fine` the
 // strength of its second, finer reading, which is taken from the projection the surface faces
 // most and fades out toward where another takes over.
-fn triplanar(o: vec3f, n: vec3f, dx: vec3f, dy: vec3f, lane: vec4f, fine: f32) -> Relief {
+fn triplanar(o: vec3f, n: vec3f, V: vec3f, dx: vec3f, dy: vec3f, lane: vec4f, fine: f32) -> Relief {
     let a = abs(n);
     let most = select(select(2, 1, a.y >= a.z), 0, a.x >= a.y && a.x >= a.z);
     let least = select(select(2, 1, a.y < a.z), 0, a.x < a.y && a.x < a.z);
@@ -51,7 +69,25 @@ fn triplanar(o: vec3f, n: vec3f, dx: vec3f, dy: vec3f, lane: vec4f, fine: f32) -
     let p = toAxis(o, most).xy;
     let px = toAxis(dx, most).xy;
     let py = toAxis(dy, most).xy;
-    let reading0 = readRelief(p * rep, lane.x, px * rep, py * rep);
+    var uv = p * rep;
+    var fineUv = p * finer;
+    // SURFACE_GRAIN (1) and SURFACE_LEATHER (5) have square tiles.
+    // Only trace the dominant projection. Fade before the axis changes and
+    // when the projected ray is subpixel at the actual render resolution.
+    let depth = select(select(0.0, scene.specular[1].z, lane.x == 1.0), scene.specular[1].w, lane.x == 5.0) * lane.w;
+    if depth > 0.0 {
+        let facing = max(dot(V, n), 0.0);
+        let tangent = toAxis(V - n * facing, most).xy;
+        // Bound the distance between samples at grazing angles.
+        let ray = -tangent * (depth * (w.x - w.y) / max(facing, 0.4));
+        let footprint = max(length(px * rep), length(py * rep));
+        let travel = length(ray) * scene.relief.z / max(footprint, 1e-7);
+        if travel > 0.4 {
+            uv = traceHeight(uv, ray * smoothstep(0.4, 1.5, travel), lane.x, px * rep, py * rep);
+            fineUv = uv * scene.relief.y;
+        }
+    }
+    let reading0 = readRelief(uv, lane.x, px * rep, py * rep);
     // Painted trim, fired clay and enamel use just the dominant
     // projection. Fade the slope at a change of axis.
     if fine == 0.0 {
@@ -61,7 +97,7 @@ fn triplanar(o: vec3f, n: vec3f, dx: vec3f, dy: vec3f, lane: vec4f, fine: f32) -
     if w.y > 0.0 {
         reading1 = readRelief(toAxis(o, between).xy * rep, lane.x, toAxis(dx, between).xy * rep, toAxis(dy, between).xy * rep);
     }
-    let reading2 = readRelief(p * finer, lane.x, px * finer, py * finer);
+    let reading2 = readRelief(fineUv, lane.x, px * finer, py * finer);
     let share = fine * (w.x - w.y);
     return Relief(
         fromAxis(reading0.xy * w.x + reading2.xy * share, most) + fromAxis(reading1.xy * w.y, between),
